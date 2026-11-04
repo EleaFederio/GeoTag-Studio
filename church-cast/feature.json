@@ -1,0 +1,80 @@
+{
+    "features" : [
+        {
+            "Song Managenent": {
+                "description": "This feature allows users to manage their song library, including adding, editing, and deleting songs.",
+                "Ultimate Guitar Integration": {
+                    "description": "This feature allows users to integrate with Ultimate Guitar to access a wide range of guitar tabs and chords."
+                },
+                "Song Arangement and Sectioning": {
+                    "description": "This feature allows users to arrange and section their songs for easier navigation and performance."
+                },
+                "Song Grouping and Categorization": {
+                    "description": "This feature allows users to group and categorize their songs for better organization."
+                },
+                "chord and lyric management": {
+                    "description": "This feature allows users to manage chords and lyrics for their songs, including adding, editing, and deleting chords and lyrics."
+                },
+                "Chord Transposition": {
+                    "description": "This feature allows users to transpose chords for their songs to different keys."
+                }
+            }
+        },
+        {
+            "Bible Management": {
+                "description": "This feature allows users to manage their Bible library, including adding, editing, and deleting Bible versions.",
+                "YouVersion Integration": {
+                    "description": "This feature allows users to integrate with YouVersion to access a wide range of Bible versions and translations."
+                },
+                "Bible Arangement and Sectioning": {
+                    "description": "This feature allows users to arrange and section their Bible for easier navigation and study."
+                },
+                "Bible Grouping and Categorization": {
+                    "description": "This feature allows users to group and categorize their Bible for better organization."
+                },
+                "Verse and Chapter Management": {
+                    "description": "This feature allows users to manage verses and chapters for their Bible, including adding, editing, and deleting verses and chapters."
+                }
+            }
+        },
+        {
+            "User Management": {
+                "description": "This feature allows users to manage their user accounts, including creating, editing, and deleting user accounts.",
+                "User Authentication and Authorization": {
+                    "description": "This feature allows users to authenticate and authorize their accounts for secure access."
+                },
+                "User Profile Management": {
+                    "description": "This feature allows users to manage their user profiles, including updating personal information and preferences."
+                }
+            }
+        },
+        {
+            "Settings Management": {
+                "description": "This feature allows users to manage their application settings, including configuring preferences and options.",
+                "Theme Customization": {
+                    "description": "This feature allows users to customize the application's theme, including selecting colors and styles."
+                },
+                "Notification Settings": {
+                    "description": "This feature allows users to configure notification settings for the application."
+                }
+            }
+        },
+        {
+            "MultiMedia Support": {
+                "description": "This feature allows users to manage and play multimedia content, including audio and video files.",
+                "Audio Playback": {
+                    "description": "This feature allows users to play audio files within the application."
+                },
+                "Video Playback": {
+                    "description": "This feature allows users to play video files within the application."
+                },
+                "PPT and PDF Support": {
+                    "description": "This feature allows users to view and manage PPT and PDF files within the application."
+                },
+                "Image Support": {
+                    "description": "This feature allows users to view and manage image files within the application."
+                }
+            }
+        }
+    ]
+}

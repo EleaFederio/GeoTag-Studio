@@ -5,8 +5,8 @@ import {
   Monitor,
   MoreHorizontal,
   Plus,
-  Radio,
 } from 'lucide-react'
+import featureData from '../feature.json'
 
 const playlistItems = [
   { title: 'Welcome', kind: 'Announcement', color: 'bg-sky-400' },
@@ -31,24 +31,68 @@ function AudienceView() {
   )
 }
 
+function FeatureOverview() {
+  const groups = featureData?.features ?? []
+
+  return (
+    <section className="mt-6 rounded-2xl border border-zinc-800 bg-zinc-900/60 p-5">
+      <div className="mb-5 flex items-end justify-between gap-3">
+        <div>
+          <p className="text-xs font-medium uppercase tracking-[0.2em] text-zinc-500">
+            Feature Suite
+          </p>
+          <h2 className="mt-2 text-xl font-semibold text-zinc-100">
+            ChurchCast capabilities
+          </h2>
+        </div>
+      </div>
+
+      <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-2">
+        {groups.map((group, groupIndex) => {
+          const [groupName, groupConfig] = Object.entries(group)[0]
+          const items = Object.entries(groupConfig ?? {}).filter(
+            ([key]) => key !== 'description',
+          )
+
+          return (
+            <div
+              key={`${groupName}-${groupIndex}`}
+              className="rounded-xl border border-zinc-800 bg-zinc-950/70 p-4"
+            >
+              <div className="flex items-center justify-between gap-3">
+                <h3 className="text-base font-semibold text-zinc-100">{groupName}</h3>
+                <span className="rounded-full border border-violet-500/30 bg-violet-500/10 px-2 py-1 text-[10px] font-medium uppercase tracking-[0.16em] text-violet-300">
+                  {items.length} features
+                </span>
+              </div>
+
+              {groupConfig?.description && (
+                <p className="mt-3 text-sm leading-relaxed text-zinc-400">
+                  {groupConfig.description}
+                </p>
+              )}
+
+              <ul className="mt-4 space-y-2">
+                {items.map(([itemName, itemValue]) => (
+                  <li key={`${groupName}-${itemName}`} className="rounded-lg bg-zinc-900/80 p-2.5">
+                    <p className="text-sm font-medium text-zinc-100">{itemName}</p>
+                    <p className="mt-1 text-xs leading-relaxed text-zinc-500">
+                      {typeof itemValue === 'object' ? itemValue.description : itemValue}
+                    </p>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )
+        })}
+      </div>
+    </section>
+  )
+}
+
 function AdminPanel() {
   return (
     <main className="flex min-h-screen flex-col bg-zinc-950 text-zinc-100">
-      <header className="flex h-16 shrink-0 items-center justify-between border-b border-zinc-800 bg-zinc-900 px-6">
-        <div className="flex items-center gap-3">
-          <div className="flex size-9 items-center justify-center rounded-xl bg-violet-500/15 text-violet-300">
-            <Radio size={19} />
-          </div>
-          <span className="text-sm font-semibold tracking-wide">
-            Vesper Worship Presenter
-          </span>
-        </div>
-        <div className="flex items-center gap-3 text-xs text-zinc-400">
-          <span className="size-2 rounded-full bg-emerald-400" />
-          Service ready
-        </div>
-      </header>
-
       <div className="grid flex-1 grid-cols-1 md:grid-cols-[250px_minmax(0,1fr)] xl:grid-cols-[250px_minmax(0,1fr)_280px]">
         <aside className="flex flex-col border-b border-zinc-800 bg-zinc-900/70 md:border-r md:border-b-0">
           <div className="flex items-center justify-between px-5 pb-3 pt-5">
@@ -128,6 +172,8 @@ function AdminPanel() {
             <span>Slide 1 of 1</span>
             <span>16:9 · Audience preview</span>
           </div>
+
+          <FeatureOverview />
         </section>
 
         <aside className="border-t border-zinc-800 bg-zinc-900/70 p-5 xl:border-l xl:border-t-0">
