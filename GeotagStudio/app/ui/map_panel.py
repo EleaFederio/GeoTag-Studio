@@ -337,6 +337,7 @@ class MapPanel(QFrame):
         super().__init__(parent)
         self.setObjectName("gpsMapPanel")
         self._ready = False
+        self._gpx_preview: tuple[list[list[list[float]]], list[dict[str, object]]] | None = None
         self._photos: list[PhotoRecord] = []
         self._selected_path = ""
         self._tile_source: TileSource | None = None
@@ -417,6 +418,12 @@ class MapPanel(QFrame):
         if self._ready:
             self._send_photos()
 
+    def set_gpx_preview(self, segments: list[list[list[float]]], matches: list[dict[str, object]]) -> None:
+        """Draw GPX segments and proposed photo positions over the existing map."""
+        self._gpx_preview = (segments, matches)
+        if self._ready:
+            self._send_gpx_preview()
+
     def showEvent(self, event: QShowEvent) -> None:
         super().showEvent(event)
         if self._ready:
@@ -468,6 +475,13 @@ class MapPanel(QFrame):
             f"{json.dumps(payload, ensure_ascii=True)}, "
             f"{json.dumps(self._selected_path, ensure_ascii=True)});"
         )
+
+    def _send_gpx_preview(self) -> None:
+        if self._ready and self._gpx_preview is not None:
+            segments, matches = self._gpx_preview
+            self.view.page().runJavaScript(
+                "GeoTagMap.setGpxPreview(" + json.dumps(segments) + "," + json.dumps(matches) + ");"
+            )
 
     def _mode_changed(self, _: int) -> None:
         mode = str(self._mode_combo.currentData())
@@ -553,6 +567,7 @@ class MapPanel(QFrame):
         self._ready = True
         self._apply_tile_config()
         self._send_photos()
+        self._send_gpx_preview()
         self._status_label.setText(self._map_status_text())
         self.map_ready.emit()
 

@@ -78,6 +78,10 @@ class BatchProcessor:
         self.metadata_service = metadata_service
         self._owned_outputs: set[str] = set()
 
+    def owns_output(self, path: Path) -> bool:
+        """Return whether this processor created this output in its current session."""
+        return str(path.resolve()).casefold() in self._owned_outputs
+
     def process(
         self,
         jobs: list[BatchJob],
@@ -87,11 +91,12 @@ class BatchProcessor:
         """Process jobs in order; cancellation is observed between files."""
         cancel_event = cancel_event or threading.Event()
         results: list[BatchFileResult] = []
+        copy_cache: dict[str, MetadataDocument] = {}
         for index, job in enumerate(jobs):
             if cancel_event.is_set():
                 return BatchSummary(len(jobs), tuple(results), tuple(jobs[index:]), True)
             try:
-                result = self._process_one(job)
+                result = self._process_one(job, copy_cache)
             except Exception as error:
                 logger.exception("Batch operation failed for %s", job.source_path)
                 result = BatchFileResult(job, False, str(error))
@@ -100,7 +105,9 @@ class BatchProcessor:
                 progress_callback(len(results), len(jobs), result)
         return BatchSummary(len(jobs), tuple(results), (), cancel_event.is_set())
 
-    def _process_one(self, job: BatchJob) -> BatchFileResult:
+    def _process_one(
+        self, job: BatchJob, copy_cache: dict[str, MetadataDocument]
+    ) -> BatchFileResult:
         source = job.source_path
         target = job.target_path
         if not source.is_file():
@@ -122,7 +129,11 @@ class BatchProcessor:
                 temporary.unlink(missing_ok=True)
 
         if job.copy_metadata_from is not None:
-            source_metadata = self.metadata_service.load(job.copy_metadata_from)
+            copy_key = str(job.copy_metadata_from.resolve()).casefold()
+            source_metadata = copy_cache.get(copy_key)
+            if source_metadata is None:
+                source_metadata = self.metadata_service.load(job.copy_metadata_from)
+                copy_cache[copy_key] = source_metadata
             changes = {
                 item.key: source_metadata.values.get(item.key, "")
                 for item in METADATA_FIELDS

@@ -81,6 +81,9 @@ The Date & Time page previews and confirms wall-clock corrections before saving
 DateTimeOriginal, CreateDate, and ModifyDate through ExifTool. It can also set
 an explicit EXIF UTC offset without converting the displayed clock to UTC; GPS
 date/time tags are preserved. Each changed photo is backed up and the saved
-values are verified. Batch Processing GPS adjustments remain session-only.
+values are verified. Batch Processing runs GPS, date/time, copyright,
+description, keywords, metadata copy, and GPS removal operations in the
+background. It reports per-file progress, supports cancellation and retry,
+and can write results to a separate output directory to preserve source files.
 Removing a photo only removes it from the current library; it does not delete
 the source image.

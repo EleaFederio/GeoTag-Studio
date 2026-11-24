@@ -31,6 +31,7 @@
       let markers = new Map();
       let selectedPath = "";
       let selectedMarker = null;
+      let gpxLayer = L.layerGroup().addTo(map);
       let editMarker = null;
       let bridge = null;
 
@@ -88,6 +89,22 @@
       }
 
       window.GeoTagMap = {
+        clearGpxPreview() { gpxLayer.clearLayers(); },
+        setGpxPreview(segments, matches) {
+          gpxLayer.clearLayers();
+          const bounds = [];
+          for (const segment of segments || []) {
+            const points = segment.map(point => [point[0], point[1]]);
+            points.forEach(point => bounds.push(point));
+            if (points.length) L.polyline(points, {color: "#26a69a", weight: 4, opacity: 0.85}).addTo(gpxLayer);
+          }
+          for (const match of matches || []) {
+            const point = [match.latitude, match.longitude];
+            bounds.push(point);
+            L.circleMarker(point, {radius: 6, color: "#ffb74d", fillOpacity: 0.9}).bindTooltip(escapeHTML(match.name)).addTo(gpxLayer);
+          }
+          if (bounds.length) map.fitBounds(bounds, {padding: [24, 24], maxZoom: 15});
+        },
         setPhotos(photos, selected) {
           markerLayer.clearLayers();
           markers = new Map();

@@ -59,7 +59,6 @@ class BatchProcessingPanel(QWidget):
         self.setObjectName("batchProcessingPanel")
         self._photos: list[PhotoRecord] = []
         self._selected: list[PhotoRecord] = []
-        self._logs: list[str] = []
         self._build_ui()
 
     def _build_ui(self) -> None:
@@ -212,9 +211,21 @@ class BatchProcessingPanel(QWidget):
         self.exact_timestamp.setDateTime(datetime.now())
         self.exact_timestamp.setEnabled(False)
         self.set_exact_timestamp.toggled.connect(self.exact_timestamp.setEnabled)
+        self.set_exact_timestamp.toggled.connect(self._set_delta_controls_enabled)
         form.addRow(self.set_exact_timestamp)
         form.addRow("Local date and time", self.exact_timestamp)
+        self.date_timezone_enabled = QCheckBox("Set explicit EXIF UTC offset")
+        self.date_timezone_offset = QLineEdit()
+        self.date_timezone_offset.setPlaceholderText("e.g. +08:00 or -05:30")
+        self.date_timezone_offset.setEnabled(False)
+        self.date_timezone_enabled.toggled.connect(self.date_timezone_offset.setEnabled)
+        form.addRow(self.date_timezone_enabled)
+        form.addRow("Timezone offset (no clock conversion)", self.date_timezone_offset)
         self.operation_stack.addWidget(page)
+
+    def _set_delta_controls_enabled(self, exact: bool) -> None:
+        for control in (self.date_hours, self.date_minutes, self.date_seconds):
+            control.setEnabled(not exact)
 
     def _build_text_page(self, key: str, label: str, multiline: bool = False) -> None:
         page = QWidget()
@@ -317,16 +328,9 @@ class BatchProcessingPanel(QWidget):
         self._update_process_enabled()
 
     def set_running(self, running: bool) -> None:
+        self._running = running
         self._update_process_enabled()
-        self.process_button.setEnabled(
-            not running and self.process_button.isEnabled()
-        )
         self.cancel_button.setEnabled(running)
-        self.operation_combo.setEnabled(not running)
-        self.operation_stack.setEnabled(not running)
-        self.output_enabled.setEnabled(not running)
-        self.output_path.setEnabled(not running and self.output_enabled.isChecked())
-        self.output_browse_button.setEnabled(not running and self.output_enabled.isChecked())
 
     def set_progress(self, completed: int, total: int, failed: int) -> None:
         self.progress.setRange(0, max(1, total))
@@ -337,7 +341,6 @@ class BatchProcessingPanel(QWidget):
         )
 
     def add_log(self, message: str) -> None:
-        self._logs.append(message)
         self.log.appendPlainText(message)
 
     def set_retry_available(self, available: bool) -> None:
@@ -346,6 +349,12 @@ class BatchProcessingPanel(QWidget):
 
     def _update_process_enabled(self) -> None:
         has_output = not self.output_enabled.isChecked() or bool(self.output_path.text().strip())
-        self.process_button.setEnabled(bool(self._selected) and has_output)
-        self.output_path.setEnabled(self.output_enabled.isChecked())
-        self.output_browse_button.setEnabled(self.output_enabled.isChecked())
+        self.process_button.setEnabled(
+            not getattr(self, "_running", False) and bool(self._selected) and has_output
+        )
+        controls_enabled = not getattr(self, "_running", False)
+        self.operation_combo.setEnabled(controls_enabled)
+        self.operation_stack.setEnabled(controls_enabled)
+        self.output_enabled.setEnabled(controls_enabled)
+        self.output_path.setEnabled(controls_enabled and self.output_enabled.isChecked())
+        self.output_browse_button.setEnabled(controls_enabled and self.output_enabled.isChecked())

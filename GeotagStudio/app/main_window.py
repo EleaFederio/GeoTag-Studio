@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import csv
 import logging
-from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from typing import Callable
@@ -23,10 +22,12 @@ from PySide6.QtCore import (
 from PySide6.QtGui import QAction, QKeySequence
 from PySide6.QtWidgets import (
     QCheckBox,
+    QComboBox,
     QDateTimeEdit,
     QDoubleSpinBox,
     QButtonGroup,
     QDialog,
+    QDialogButtonBox,
     QFileDialog,
     QFormLayout,
     QFrame,
@@ -37,6 +38,7 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QMessageBox,
     QProgressBar,
+    QPlainTextEdit,
     QPushButton,
     QSizePolicy,
     QSlider,
@@ -52,6 +54,13 @@ from PySide6.QtWidgets import (
 )
 
 from app.photo_manager import SUPPORTED_EXTENSIONS, PhotoManager, PhotoRecord
+from app.camera_profiles import (
+    CameraProfile,
+    builtin_profiles,
+    custom_profiles_from_json,
+    custom_profiles_to_json,
+    normalize_camera_formats,
+)
 from app.date_time_editor import DateTimeCorrection
 from app.batch_processor import (
     BatchFileResult,
@@ -66,6 +75,7 @@ from app.ui.metadata_inspector import MetadataInspector
 from app.ui.map_panel import MapPanel
 from app.ui.photo_gallery import PhotoGallery
 from app.ui.batch_processing_panel import BatchProcessingPanel
+from app.ui.gpx_track_dialog import GPXTrackDialog
 from app.services.geocoding_service import (
     GeocodedPlace,
     GeocodingError,
@@ -680,9 +690,27 @@ class MainWindow(QMainWindow):
             self._map_coordinates_selected
         )
         self._map_panel.photo_selected.connect(self._select_photo_from_map)
+        gpx_button = QPushButton("Geotag from GPX…")
+        gpx_button.setObjectName("secondaryButton")
+        gpx_button.clicked.connect(self._open_gpx_geotagger)
+        self._gps_editor.layout().addWidget(gpx_button)
         layout.addWidget(self._gps_editor)
         layout.addWidget(self._map_panel, 1)
         return page
+
+    def _open_gpx_geotagger(self) -> None:
+        """Open review-first GPX matching for selected photos or the whole library."""
+        if self._batch_worker is not None or self._gps_batch_workers or self._metadata_busy_paths:
+            self._show_information("Finish the active metadata operation before starting GPX geotagging.")
+            return
+        if not hasattr(self, "_gallery") or not self._gallery.photos:
+            self._show_information("Import photos before matching them to a GPX track.")
+            return
+        selected = self._gallery.selected_photos
+        photos = selected or self._gallery.photos
+        dialog = GPXTrackDialog(photos, self._batch_processor, self._map_panel, self)
+        dialog.exec()
+        self._map_panel.set_photos(self._gallery.photos, self._gallery.selected_photos)
 
     def _create_metadata_page(self) -> QWidget:
         return self._action_page(
@@ -810,9 +838,49 @@ class MainWindow(QMainWindow):
         layout.setSpacing(12)
         layout.addWidget(
             self._info_card(
-                "Camera models in your library",
-                "Choose a camera and show its photos in the library. Camera profiles "
-                "are derived from each photo's readable metadata.",
+                "Camera profile manager",
+                "Profiles help identify camera metadata and filter photos. Selecting a profile never writes EXIF. Camera make/model changes remain an explicit action in the metadata editor.",
+            )
+        )
+        self._camera_custom_profiles = list(
+            custom_profiles_from_json(str(self._settings.value("custom_camera_profiles", "[]")))
+        )
+        self._camera_profile_combo = QComboBox()
+        self._camera_profile_combo.setObjectName("cameraProfileCombo")
+        self._camera_profiles = [*builtin_profiles(), *self._camera_custom_profiles]
+        for profile in self._camera_profiles:
+            suffix = " · Custom" if profile.custom else ""
+            self._camera_profile_combo.addItem(
+                f"{profile.manufacturer} {profile.model}{suffix}", profile
+            )
+        self._camera_profile_combo.currentIndexChanged.connect(
+            self._camera_profile_changed
+        )
+        profile_row = QHBoxLayout()
+        profile_row.addWidget(QLabel("Manual camera selection"))
+        profile_row.addWidget(self._camera_profile_combo, 1)
+        self._add_camera_profile_button = QPushButton("Add custom profile…")
+        self._add_camera_profile_button.setObjectName("secondaryButton")
+        self._add_camera_profile_button.clicked.connect(self._add_custom_camera_profile)
+        profile_row.addWidget(self._add_camera_profile_button)
+        layout.addLayout(profile_row)
+        self._camera_profile_details = QLabel()
+        self._camera_profile_details.setObjectName("bodyText")
+        self._camera_profile_details.setWordWrap(True)
+        layout.addWidget(self._camera_profile_details)
+        self._camera_metadata_details = QPlainTextEdit()
+        self._camera_metadata_details.setObjectName("cameraMetadataDetails")
+        self._camera_metadata_details.setReadOnly(True)
+        self._camera_metadata_details.setMaximumHeight(155)
+        layout.addWidget(self._camera_metadata_details)
+        self._camera_profile_filter_button = QPushButton("Show photos matching profile")
+        self._camera_profile_filter_button.setObjectName("secondaryButton")
+        self._camera_profile_filter_button.clicked.connect(self._filter_by_camera_profile)
+        layout.addWidget(self._camera_profile_filter_button, 0, Qt.AlignmentFlag.AlignRight)
+        layout.addWidget(
+            self._info_card(
+                "Detected cameras in this library",
+                "Detected make and model values come from EXIF. Select a detected row to filter the library.",
             )
         )
         self._camera_table = QTableWidget(0, 2)
@@ -832,7 +900,108 @@ class MainWindow(QMainWindow):
         self._show_camera_button.setEnabled(False)
         self._show_camera_button.clicked.connect(self._show_selected_camera)
         layout.addWidget(self._show_camera_button, 0, Qt.AlignmentFlag.AlignRight)
+        self._camera_profile_changed()
         return page
+
+    def _camera_profile_changed(self, *_: object) -> None:
+        profile = self._camera_profile_combo.currentData()
+        if not isinstance(profile, CameraProfile):
+            return
+        exif_models = ", ".join(profile.exif_models) or "any model with this make"
+        maker_support = (
+            f"ExifTool maker-note group: {profile.maker_note_group} (decoded tag family supported)."
+            if profile.maker_note_group
+            else "ExifTool maker-note group: no built-in manufacturer mapping."
+        )
+        camera_raw = ", ".join(profile.camera_raw_formats) or "varies by model"
+        app_raw = ", ".join(sorted(ext.lstrip(".").upper() for ext in SUPPORTED_EXTENSIONS))
+        raw_supported = sorted(set(profile.camera_raw_formats) & {ext.lstrip(".").upper() for ext in SUPPORTED_EXTENSIONS})
+        raw_status = ", ".join(raw_supported) if raw_supported else "none of this profile's listed RAW extensions"
+        self._camera_profile_details.setText(
+            f"EXIF make/model match: {profile.manufacturer} · {exif_models}\n"
+            f"Camera RAW families (reference): {camera_raw}. Supported here: {raw_status}.\n"
+            f"GeoTag Studio import formats: {app_raw}. {maker_support}"
+        )
+        self._update_camera_metadata_details()
+
+    def _update_camera_metadata_details(self) -> None:
+        if not hasattr(self, "_camera_metadata_details"):
+            return
+        selected = self._gallery.selected_photos if hasattr(self, "_gallery") else []
+        if not selected:
+            self._camera_metadata_details.setPlainText(
+                "Select one photo in the library to inspect its detected camera and lens metadata."
+            )
+            return
+        photo = selected[0]
+        profile = self._camera_profile_combo.currentData()
+        match = isinstance(profile, CameraProfile) and profile.matches(
+            photo.camera_make, photo.camera_model
+        )
+        values = (
+            f"Selected photo: {photo.path.name}\n"
+            f"Detected EXIF make: {photo.camera_make or 'Not present'}\n"
+            f"Detected EXIF model: {photo.camera_model or 'Not present'}\n"
+            f"Lens: {photo.lens if photo.lens != 'Unknown lens' else 'Not present'}\n"
+            f"ISO: {photo.iso or 'Not present'} · Aperture: {photo.aperture or 'Not present'} · "
+            f"Shutter: {photo.shutter_speed or 'Not present'} · Focal length: {photo.focal_length or 'Not present'}\n"
+            f"Selected profile match: {'Yes' if match else 'No'}\n"
+            "Maker notes: retained in the source file; profile selection does not edit metadata."
+        )
+        self._camera_metadata_details.setPlainText(values)
+
+    def _filter_by_camera_profile(self) -> None:
+        profile = self._camera_profile_combo.currentData()
+        if not isinstance(profile, CameraProfile):
+            return
+        search_value = profile.exif_models[0] if profile.exif_models else profile.manufacturer
+        self._search_input.setText(search_value)
+        self.navigate_to("library")
+
+    def _add_custom_camera_profile(self) -> None:
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Add custom camera profile")
+        dialog.setMinimumWidth(430)
+        layout = QVBoxLayout(dialog)
+        form = QFormLayout()
+        manufacturer = QLineEdit()
+        model = QLineEdit()
+        aliases = QLineEdit()
+        formats = QLineEdit()
+        aliases.setPlaceholderText("Comma-separated EXIF model aliases (optional)")
+        formats.setPlaceholderText("For example: CR3, NEF, RAF (informational)")
+        form.addRow("Manufacturer", manufacturer)
+        form.addRow("Profile name", model)
+        form.addRow("EXIF model aliases", aliases)
+        form.addRow("Camera RAW formats", formats)
+        layout.addLayout(form)
+        layout.addWidget(QLabel("A custom profile is descriptive and never changes photo metadata."))
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        make_text, model_text = manufacturer.text().strip(), model.text().strip()
+        if not make_text or not model_text:
+            self._show_information("Enter both a manufacturer and profile name.")
+            return
+        aliases_list = tuple(item.strip() for item in aliases.text().split(",") if item.strip())
+        profile = CameraProfile(
+            f"custom-{len(self._camera_custom_profiles) + 1}", make_text, model_text,
+            aliases_list, normalize_camera_formats(formats.text()), True,
+        )
+        self._camera_custom_profiles.append(profile)
+        self._settings.setValue(
+            "custom_camera_profiles", custom_profiles_to_json(self._camera_custom_profiles)
+        )
+        self._camera_profiles.append(profile)
+        self._camera_profile_combo.addItem(
+            f"{profile.manufacturer} {profile.model} · Custom", profile
+        )
+        self._camera_profile_combo.setCurrentIndex(self._camera_profile_combo.count() - 1)
 
     def _create_settings_page(self) -> QWidget:
         page = QWidget()
@@ -1071,6 +1240,7 @@ class MainWindow(QMainWindow):
         self._update_date_action()
         if hasattr(self, "_batch_panel"):
             self._batch_panel.set_photos(self._gallery.photos, photos)
+        self._update_camera_metadata_details()
         if len(photos) == 1:
             photo = photos[0]
             key = self._metadata_key(photo.path)
@@ -1584,8 +1754,17 @@ class MainWindow(QMainWindow):
                     if panel.set_exact_timestamp.isChecked()
                     else None
                 ),
+                timezone_offset=(
+                    panel.date_timezone_offset.text().strip()
+                    if panel.date_timezone_enabled.isChecked()
+                    else None
+                ),
             )
-            if date_correction.delta.total_seconds() == 0 and date_correction.set_timestamp is None:
+            if (
+                date_correction.delta.total_seconds() == 0
+                and date_correction.set_timestamp is None
+                and date_correction.timezone_offset is None
+            ):
                 raise ValueError("Enter a date/time correction or choose an exact timestamp.")
         elif operation == "copyright":
             value = panel.copyright_input.text()
@@ -1612,8 +1791,7 @@ class MainWindow(QMainWindow):
                 candidate = output_root / f"{index:04d}_{photo.path.name}"
                 while (
                     str(candidate.resolve()).casefold() in used_targets
-                    or (candidate.exists() and str(candidate.resolve()).casefold()
-                        not in self._batch_processor._owned_outputs)
+                    or candidate.exists()
                 ):
                     candidate = candidate.with_name(f"{index:04d}_{candidate.name}")
                 used_targets.add(str(candidate.resolve()).casefold())
@@ -1644,7 +1822,10 @@ class MainWindow(QMainWindow):
             self._metadata_key(job.copy_metadata_from)
             for job in jobs if job.copy_metadata_from is not None
         }
-        busy = locked & self._metadata_busy_paths
+        loading = {
+            self._metadata_key(worker.path) for worker in self._metadata_workers
+        }
+        busy = locked & (self._metadata_busy_paths | loading)
         if busy:
             self._show_information("Wait for current metadata operations to finish before starting this batch.")
             return
@@ -1669,12 +1850,25 @@ class MainWindow(QMainWindow):
         if not jobs:
             self._show_information("There are no failed or remaining files to retry.")
             return
+        if self._workers:
+            self._show_information(
+                "Wait for the current photo import to finish before processing this batch."
+            )
+            return
         locked = {
             self._metadata_key(job.source_path) for job in jobs
         } | {
             self._metadata_key(job.copy_metadata_from)
             for job in jobs if job.copy_metadata_from is not None
         }
+        loading = {
+            self._metadata_key(worker.path) for worker in self._metadata_workers
+        }
+        if locked & (self._metadata_busy_paths | loading):
+            self._show_information(
+                "Wait for current metadata operations to finish before processing this batch."
+            )
+            return
         self._batch_locked_paths = locked
         self._metadata_busy_paths.update(locked)
         self._batch_failed_count = 0
@@ -1748,6 +1942,13 @@ class MainWindow(QMainWindow):
                         item.write_result.document,
                         set(item.write_result.modified_fields),
                     )
+                    selected = self._gallery.selected_photos
+                    if (
+                        len(selected) == 1
+                        and self._metadata_key(selected[0].path)
+                        == self._metadata_key(photo.path)
+                    ):
+                        self._inspector.set_metadata(item.write_result.document)
         self._gallery.refresh_cards()
         self._update_library_views()
         self._status_label.setText(
@@ -1888,6 +2089,7 @@ class MainWindow(QMainWindow):
                 camera_cell.setData(Qt.ItemDataRole.UserRole, camera)
                 self._camera_table.setItem(row, 0, camera_cell)
                 self._camera_table.setItem(row, 1, count_cell)
+            self._update_camera_metadata_details()
 
     def _gps_editor_coordinates_changed(self, value: object) -> None:
         coordinates = value if isinstance(value, GPSCoordinates) else None

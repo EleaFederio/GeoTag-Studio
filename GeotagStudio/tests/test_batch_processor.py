@@ -7,7 +7,10 @@ import threading
 import unittest
 from pathlib import Path
 
-from app.batch_processor import BatchJob, BatchProcessor
+from PySide6.QtCore import QThreadPool
+
+from app.batch_processor import BatchJob, BatchProcessor, BatchWorker
+from app.date_time_editor import DateTimeCorrection
 from app.services.metadata_service import MetadataDocument, MetadataWriteResult
 
 
@@ -15,11 +18,25 @@ class _MemoryMetadataService:
     def __init__(self) -> None:
         self.writes: list[tuple[Path, dict[str, str]]] = []
         self.fail_once: set[Path] = set()
+        self.load_values: dict[Path, dict[str, str]] = {}
+        self.write_threads: list[int] = []
 
     def load(self, path: Path) -> MetadataDocument:
         if not path.is_file():
             raise FileNotFoundError(path)
-        return MetadataDocument(path, {"image_description": "old", "gps_latitude": ""})
+        return MetadataDocument(
+            path,
+            self.load_values.get(
+                path,
+                {
+                    "image_description": "old",
+                    "gps_latitude": "",
+                    "datetime_original": "2024-01-01 10:00:00",
+                    "create_date": "2024-01-01 10:01:00",
+                    "modify_date": "2024-01-01 10:02:00",
+                },
+            ),
+        )
 
     def write(self, path: Path, original: MetadataDocument, changes):
         if path in self.fail_once:
@@ -27,6 +44,7 @@ class _MemoryMetadataService:
             raise RuntimeError("simulated write failure")
         normalized = dict(changes)
         self.writes.append((path, normalized))
+        self.write_threads.append(threading.get_ident())
         values = dict(original.values)
         values.update(normalized)
         return MetadataWriteResult(
@@ -109,6 +127,60 @@ class BatchProcessorTests(unittest.TestCase):
 
         self.assertEqual(summary.failed_files, 1)
         self.assertEqual(destination.read_bytes(), b"keep existing data")
+
+    def test_different_gps_locations_are_kept_per_job(self) -> None:
+        jobs = [
+            BatchJob(self.paths[0], {"gps_latitude": "12.5", "gps_longitude": "45.25"}),
+            BatchJob(self.paths[1], {"gps_latitude": "-33.9", "gps_longitude": "151.2"}),
+        ]
+
+        summary = self.processor.process(jobs)
+
+        self.assertEqual(summary.successful_files, 2)
+        self.assertEqual(self.service.writes[0][1]["gps_latitude"], "12.5")
+        self.assertEqual(self.service.writes[1][1]["gps_latitude"], "-33.9")
+
+    def test_date_correction_and_metadata_copy_use_existing_fields(self) -> None:
+        correction = DateTimeCorrection(hours=8)
+        date_job = BatchJob(self.paths[0], date_time_correction=correction)
+        self.service.load_values[self.paths[1]] = {
+            "image_description": "copied description",
+            "gps_latitude": "1.5",
+            "datetime_original": "2024-01-01 00:00:00",
+            "create_date": "2024-01-01 00:01:00",
+            "modify_date": "2024-01-01 00:02:00",
+        }
+        copy_job = BatchJob(self.paths[2], copy_metadata_from=self.paths[1])
+
+        summary = self.processor.process([date_job, copy_job])
+
+        self.assertEqual(summary.successful_files, 2)
+        self.assertEqual(
+            self.service.writes[0][1]["datetime_original"], "2024-01-01 18:00:00"
+        )
+        self.assertEqual(
+            self.service.writes[1][1]["image_description"], "copied description"
+        )
+        self.assertEqual(self.service.writes[1][1]["gps_latitude"], "1.5")
+
+    def test_gps_removal_routes_through_metadata_service(self) -> None:
+        summary = self.processor.process([BatchJob(self.paths[0], remove_gps=True)])
+
+        self.assertEqual(summary.successful_files, 1)
+        self.assertEqual(self.service.writes[0][1], {"remove_gps": "true"})
+
+    def test_qrunnable_executes_file_work_off_the_calling_thread(self) -> None:
+        main_thread = threading.get_ident()
+        worker = BatchWorker(
+            self.processor,
+            [BatchJob(self.paths[0], {"copyright": "Studio"})],
+        )
+
+        QThreadPool.globalInstance().start(worker)
+        self.assertTrue(QThreadPool.globalInstance().waitForDone(5000))
+
+        self.assertEqual(len(self.service.write_threads), 1)
+        self.assertNotEqual(self.service.write_threads[0], main_thread)
 
 
 if __name__ == "__main__":
