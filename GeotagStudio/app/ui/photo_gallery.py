@@ -464,6 +464,21 @@ class PhotoGallery(QWidget):
             self._list.clearSelection()
         self._selection_updated()
 
+    def select_photo(self, path: Path) -> bool:
+        """Select one photo by path, clearing a filter if it currently hides it."""
+        path_key = str(path.resolve()).casefold()
+        item = self._items.get(path_key)
+        if item is None:
+            return False
+        if item.isHidden():
+            self.set_filter("")
+        with QSignalBlocker(self._list.selectionModel()):
+            self._list.clearSelection()
+            item.setSelected(True)
+            self._set_checkbox(self._cards[path_key], True)
+        self._selection_updated()
+        return True
+
     def remove_selected(self) -> None:
         """Request removal from the library without deleting source files."""
         selected = self.selected_photos

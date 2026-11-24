@@ -11,6 +11,7 @@ from pathlib import Path
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 from app.main_window import MainWindow
+from app.ui.map_panel import register_map_url_scheme
 
 
 def _configure_logging() -> None:
@@ -39,6 +40,7 @@ def main() -> int:
         _configure_logging()
         logging.info("Starting GeoTag Studio")
 
+        register_map_url_scheme()
         application = QApplication(sys.argv)
         application.setApplicationName("GeoTag Studio")
         application.setOrganizationName("GeoTag Studio")

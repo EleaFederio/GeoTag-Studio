@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import csv
 import logging
-import webbrowser
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from typing import Callable
@@ -40,6 +40,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QSizePolicy,
     QSlider,
+    QSpinBox,
     QStackedWidget,
     QStatusBar,
     QStyle,
@@ -51,9 +52,25 @@ from PySide6.QtWidgets import (
 )
 
 from app.photo_manager import SUPPORTED_EXTENSIONS, PhotoManager, PhotoRecord
+from app.date_time_editor import DateTimeCorrection
+from app.batch_processor import (
+    BatchFileResult,
+    BatchJob,
+    BatchProcessor,
+    BatchSummary,
+    BatchWorker,
+)
+from app.gps_editor import GPSCoordinates, GpsEditor
 from app.ui.metadata_editor_dialog import MetadataEditorDialog
 from app.ui.metadata_inspector import MetadataInspector
+from app.ui.map_panel import MapPanel
 from app.ui.photo_gallery import PhotoGallery
+from app.ui.batch_processing_panel import BatchProcessingPanel
+from app.services.geocoding_service import (
+    GeocodedPlace,
+    GeocodingError,
+    NominatimService,
+)
 from app.services.metadata_service import (
     MetadataDocument,
     MetadataError,
@@ -157,6 +174,127 @@ class _MetadataTask(QRunnable):
             self.signals.failed.emit(str(error))
 
 
+class _GpsLookupSignals(QObject):
+    """Deliver geocoding results to the Qt main thread."""
+
+    completed = Signal(object)
+    failed = Signal(str)
+
+
+class _GpsLookupTask(QRunnable):
+    """Run one user-requested place search or reverse-geocoding lookup."""
+
+    def __init__(
+        self,
+        kind: str,
+        generation: int,
+        context: object,
+        operation: Callable[[], object],
+    ) -> None:
+        super().__init__()
+        self.kind = kind
+        self.generation = generation
+        self.context = context
+        self.operation = operation
+        self.signals = _GpsLookupSignals()
+
+    def run(self) -> None:
+        try:
+            self.signals.completed.emit(self.operation())
+        except GeocodingError as error:
+            self.signals.failed.emit(str(error))
+        except Exception as error:
+            logger.exception("GPS %s request failed", self.kind)
+            self.signals.failed.emit(str(error))
+
+
+class _GpsBatchSignals(QObject):
+    """Deliver GPS batch progress and per-photo outcomes to the UI thread."""
+
+    progress = Signal(int, int)
+    completed = Signal(object)
+
+
+class _GpsBatchTask(QRunnable):
+    """Apply a verified GPS metadata operation to photos independently."""
+
+    def __init__(
+        self,
+        kind: str,
+        paths: list[Path],
+        operation: Callable[[Path], MetadataWriteResult],
+    ) -> None:
+        super().__init__()
+        self.kind = kind
+        self.paths = paths
+        self.operation = operation
+        self.signals = _GpsBatchSignals()
+
+    def run(self) -> None:
+        outcomes: list[tuple[Path, MetadataWriteResult | str]] = []
+        total = len(self.paths)
+        for index, path in enumerate(self.paths, start=1):
+            try:
+                outcomes.append((path, self.operation(path)))
+            except Exception as error:
+                logger.exception("GPS %s failed for %s", self.kind, path)
+                outcomes.append((path, str(error)))
+            self.signals.progress.emit(index, total)
+        self.signals.completed.emit((self.kind, outcomes))
+
+
+class _DateTimeTaskSignals(QObject):
+    completed = Signal(object)
+
+
+class _DateTimePreviewTask(QRunnable):
+    """Read selected photos and prepare a date correction preview off-thread."""
+
+    def __init__(self, paths: list[Path], service: MetadataService,
+                 correction: DateTimeCorrection) -> None:
+        super().__init__()
+        self.paths = paths
+        self.service = service
+        self.correction = correction
+        self.signals = _DateTimeTaskSignals()
+
+    def run(self) -> None:
+        results: list[tuple[Path, MetadataDocument | None, dict[str, str], str]] = []
+        for path in self.paths:
+            try:
+                document = self.service.load(path)
+                changes = self.correction.corrected_values(document)
+                results.append((path, document, changes, ""))
+            except Exception as error:
+                logger.exception("Could not preview date correction for %s", path)
+                results.append((path, None, {}, str(error)))
+        self.signals.completed.emit((self.correction, results))
+
+
+class _DateTimeWriteTask(QRunnable):
+    """Write and verify a prepared date correction independently per photo."""
+
+    def __init__(self, entries: list[tuple[Path, MetadataDocument, dict[str, str]], ...],
+                 service: MetadataService) -> None:
+        super().__init__()
+        self.entries = list(entries)
+        self.service = service
+        self.signals = _GpsBatchSignals()
+
+    def run(self) -> None:
+        outcomes: list[tuple[Path, MetadataWriteResult | str]] = []
+        total = len(self.entries)
+        for index, (path, document, changes) in enumerate(self.entries, start=1):
+            try:
+                result = self.service.write(path, document, changes)
+                outcomes.append((path, result))
+            except Exception as error:
+                logger.exception("Date/time correction failed for %s", path)
+                outcomes.append((path, str(error)))
+            self.signals.progress.emit(index, total)
+        self.signals.completed.emit(("date/time correction", outcomes))
+
+
 class MainWindow(QMainWindow):
     """Responsive photo workspace with nine navigable desktop sections."""
 
@@ -181,7 +319,7 @@ class MainWindow(QMainWindow):
             "gps",
             "GPS Map",
             "GPS map",
-            "Find geotagged photos and open their coordinates in OpenStreetMap.",
+            "Inspect photo locations, edit GPS, and browse online or local maps.",
             QStyle.StandardPixmap.SP_DialogApplyButton,
         ),
         (
@@ -202,7 +340,7 @@ class MainWindow(QMainWindow):
             "batch",
             "Batch Processing",
             "Batch processing",
-            "Apply GPS coordinates to the current multi-selection.",
+            "Apply verified metadata changes to large photo selections.",
             QStyle.StandardPixmap.SP_ArrowRight,
         ),
         (
@@ -241,6 +379,17 @@ class MainWindow(QMainWindow):
         self._metadata_cache: dict[str, MetadataDocument] = {}
         self._metadata_workers: list[_MetadataTask] = []
         self._metadata_busy_paths: set[str] = set()
+        self._gps_batch_workers: list[_GpsBatchTask] = []
+        self._date_time_workers: list[QRunnable] = []
+        self._batch_worker: BatchWorker | None = None
+        self._batch_processor = BatchProcessor(self._metadata_service)
+        self._batch_retry_jobs: list[BatchJob] = []
+        self._batch_locked_paths: set[str] = set()
+        self._batch_failed_count = 0
+        self._batch_summary: BatchSummary | None = None
+        self._gps_lookup_workers: list[_GpsLookupTask] = []
+        self._gps_lookup_generation = 0
+        self._geocoding_service = NominatimService()
         self._active_metadata_dialog: MetadataEditorDialog | None = None
         self._inspected_path_key: str | None = None
 
@@ -510,36 +659,29 @@ class MainWindow(QMainWindow):
 
     def _create_gps_page(self) -> QWidget:
         page = QWidget()
-        layout = QVBoxLayout(page)
+        layout = QHBoxLayout(page)
         layout.setContentsMargins(0, 2, 0, 0)
         layout.setSpacing(12)
-        info = self._info_card(
-            "GPS coordinates in your library",
-            "Review photos that already contain GPS coordinates. Open a selected "
-            "location in OpenStreetMap; this does not change the image.",
+        self._gps_editor = GpsEditor()
+        self._gps_editor.setMaximumWidth(360)
+        self._gps_editor.coordinates_changed.connect(
+            self._gps_editor_coordinates_changed
         )
-        layout.addWidget(info)
-
-        self._gps_table = QTableWidget(0, 4)
-        self._gps_table.setObjectName("dataTable")
-        self._gps_table.setHorizontalHeaderLabels(
-            ("File name", "Camera", "Latitude", "Longitude")
+        self._gps_editor.apply_requested.connect(self._apply_gps_coordinates)
+        self._gps_editor.remove_requested.connect(self._remove_gps_coordinates)
+        self._gps_editor.copy_requested.connect(self._copy_gps_from_photo)
+        self._gps_editor.place_search_requested.connect(self._search_gps_place)
+        self._gps_editor.reverse_geocode_requested.connect(
+            self._reverse_geocode_location
         )
-        self._configure_table(self._gps_table)
-        self._gps_table.setSelectionBehavior(
-            QTableWidget.SelectionBehavior.SelectRows
+        self._gps_editor.zoom_requested.connect(self._map_panel_zoom_to_selected)
+        self._map_panel = MapPanel()
+        self._map_panel.coordinates_selected.connect(
+            self._map_coordinates_selected
         )
-        self._gps_table.itemSelectionChanged.connect(self._gps_table_selection_changed)
-        layout.addWidget(self._gps_table, 1)
-
-        actions = QHBoxLayout()
-        actions.addStretch(1)
-        self._open_map_button = QPushButton("Open selected location in OpenStreetMap")
-        self._open_map_button.setObjectName("secondaryButton")
-        self._open_map_button.setEnabled(False)
-        self._open_map_button.clicked.connect(self._open_selected_map_location)
-        actions.addWidget(self._open_map_button)
-        layout.addLayout(actions)
+        self._map_panel.photo_selected.connect(self._select_photo_from_map)
+        layout.addWidget(self._gps_editor)
+        layout.addWidget(self._map_panel, 1)
         return page
 
     def _create_metadata_page(self) -> QWidget:
@@ -560,8 +702,9 @@ class MainWindow(QMainWindow):
         layout.addWidget(
             self._info_card(
                 "Adjust the selected photos",
-                "Set a shared capture date and time for the current selection. These "
-                "changes stay in the open workspace; image files are not modified.",
+                "Correct existing EXIF timestamps for selected photos. Signed time "
+                "adjustments preserve each timestamp's wall clock and GPS timestamps. "
+                "Each file is backed up and verified.",
             )
         )
 
@@ -570,21 +713,51 @@ class MainWindow(QMainWindow):
         card_layout = QVBoxLayout(card)
         card_layout.setContentsMargins(22, 20, 22, 20)
         card_layout.setSpacing(14)
-        heading = QLabel("New capture date & time")
+        heading = QLabel("Time correction")
         heading.setObjectName("cardTitle")
-        self._date_time_edit = QDateTimeEdit()
-        self._date_time_edit.setObjectName("dateTimeEdit")
-        self._date_time_edit.setCalendarPopup(True)
-        self._date_time_edit.setDisplayFormat("yyyy-MM-dd HH:mm:ss")
-        self._date_time_edit.setDateTime(QDateTime.currentDateTime())
-        self._apply_date_button = QPushButton("Apply to selected photos")
+        form = QFormLayout()
+        self._date_hours = self._time_delta_input()
+        self._date_minutes = self._time_delta_input()
+        self._date_seconds = self._time_delta_input()
+        form.addRow("Add / subtract hours", self._date_hours)
+        form.addRow("Add / subtract minutes", self._date_minutes)
+        form.addRow("Add / subtract seconds", self._date_seconds)
+        self._date_timezone_enabled = QCheckBox("Set explicit EXIF timezone offset")
+        self._date_timezone_offset = QLineEdit()
+        self._date_timezone_offset.setPlaceholderText("e.g. +08:00 or -05:30")
+        self._date_timezone_offset.setEnabled(False)
+        self._date_timezone_enabled.toggled.connect(self._date_timezone_offset.setEnabled)
+        self._date_timezone_enabled.toggled.connect(self._update_date_action)
+        self._date_timezone_offset.textChanged.connect(self._update_date_action)
+        form.addRow(self._date_timezone_enabled)
+        form.addRow("UTC offset (clock time is not converted)", self._date_timezone_offset)
+        self._set_exact_timestamp = QCheckBox(
+            "Set capture, digitized, and modified timestamps to one value"
+        )
+        self._exact_timestamp = QDateTimeEdit()
+        self._exact_timestamp.setCalendarPopup(True)
+        self._exact_timestamp.setDisplayFormat("yyyy-MM-dd HH:mm:ss")
+        self._exact_timestamp.setDateTime(QDateTime.currentDateTime())
+        self._exact_timestamp.setEnabled(False)
+        self._set_exact_timestamp.toggled.connect(self._exact_timestamp.setEnabled)
+        self._set_exact_timestamp.toggled.connect(self._set_delta_controls_enabled)
+        self._set_exact_timestamp.toggled.connect(self._update_date_action)
+        form.addRow(self._set_exact_timestamp)
+        form.addRow("Local wall-clock date and time", self._exact_timestamp)
+        self._apply_date_button = QPushButton("Preview date and time changes…")
         self._apply_date_button.setObjectName("primaryButton")
         self._apply_date_button.setEnabled(False)
-        self._apply_date_button.clicked.connect(self._apply_capture_date)
+        self._apply_date_button.clicked.connect(self._preview_date_correction)
         self._date_selection_hint = QLabel("Select one or more photos first.")
         self._date_selection_hint.setObjectName("bodyText")
         card_layout.addWidget(heading)
-        card_layout.addWidget(self._date_time_edit)
+        card_layout.addLayout(form)
+        note = QLabel(
+            "DateTimeOriginal, CreateDate, and ModifyDate are shifted independently. "
+            "GPSDateStamp and GPSTimeStamp are preserved."
+        )
+        note.setWordWrap(True)
+        card_layout.addWidget(note)
         card_layout.addWidget(self._date_selection_hint)
         card_layout.addWidget(self._apply_date_button, 0, Qt.AlignmentFlag.AlignLeft)
         card_layout.addStretch(1)
@@ -592,44 +765,33 @@ class MainWindow(QMainWindow):
         layout.addStretch(1)
         return page
 
-    def _create_batch_page(self) -> QWidget:
-        page = QWidget()
-        layout = QVBoxLayout(page)
-        layout.setContentsMargins(0, 2, 0, 0)
-        layout.setSpacing(12)
-        layout.addWidget(
-            self._info_card(
-                "Batch GPS for your selection",
-                "Set GPS coordinates on several selected photos at once. The update "
-                "applies to the current session only and never writes to the files.",
-            )
-        )
+    def _set_delta_controls_enabled(self, enabled: bool) -> None:
+        for control in (self._date_hours, self._date_minutes, self._date_seconds):
+            control.setEnabled(not enabled)
 
-        card = QFrame()
-        card.setObjectName("pageCard")
-        card_layout = QVBoxLayout(card)
-        card_layout.setContentsMargins(22, 20, 22, 20)
-        card_layout.setSpacing(14)
-        heading = QLabel("Coordinates to apply")
-        heading.setObjectName("cardTitle")
-        form = QFormLayout()
-        self._batch_latitude = self._coordinate_input(-90, 90)
-        self._batch_longitude = self._coordinate_input(-180, 180)
-        form.addRow("Latitude", self._batch_latitude)
-        form.addRow("Longitude", self._batch_longitude)
-        self._batch_gps_button = QPushButton("Set GPS on selected photos")
-        self._batch_gps_button.setObjectName("primaryButton")
-        self._batch_gps_button.setEnabled(False)
-        self._batch_gps_button.clicked.connect(self._apply_batch_gps)
-        self._batch_gps_hint = QLabel("Select one or more photos first.")
-        self._batch_gps_hint.setObjectName("bodyText")
-        card_layout.addWidget(heading)
-        card_layout.addLayout(form)
-        card_layout.addWidget(self._batch_gps_hint)
-        card_layout.addWidget(self._batch_gps_button, 0, Qt.AlignmentFlag.AlignLeft)
-        layout.addWidget(card)
-        layout.addStretch(1)
-        return page
+    @staticmethod
+    def _time_delta_input() -> QSpinBox:
+        field = QSpinBox()
+        field.setRange(-9999, 9999)
+        field.setKeyboardTracking(False)
+        return field
+
+    def _update_date_action(self, *_: object) -> None:
+        selected = bool(self._gallery.selected_photos) if hasattr(self, "_gallery") else False
+        offset_valid = (
+            not self._date_timezone_enabled.isChecked()
+            or bool(self._date_timezone_offset.text().strip())
+        )
+        self._apply_date_button.setEnabled(selected and offset_valid)
+
+    def _create_batch_page(self) -> QWidget:
+        self._batch_panel = BatchProcessingPanel()
+        self._batch_panel.process_requested.connect(self._start_batch_processing)
+        self._batch_panel.cancel_requested.connect(self._cancel_batch_processing)
+        self._batch_panel.retry_requested.connect(self._retry_batch_processing)
+        self._batch_panel.report_requested.connect(self._save_batch_error_report)
+        self._batch_panel.output_browse_requested.connect(self._choose_batch_output)
+        return self._batch_panel
 
     def _create_export_page(self) -> QWidget:
         return self._action_page(
@@ -894,10 +1056,21 @@ class MainWindow(QMainWindow):
 
     def _selection_changed(self, photos: list[PhotoRecord]) -> None:
         self._inspector.set_photos(photos)
+        if hasattr(self, "_gps_editor"):
+            self._gps_editor.set_photos(self._gallery.photos, photos)
+            self._map_panel.set_photos(self._gallery.photos, photos)
+            if len(photos) == 1:
+                self._gps_editor.set_coordinates(
+                    photos[0].latitude,
+                    photos[0].longitude,
+                )
+            elif not photos:
+                self._gps_editor.set_coordinates(None, None)
         count = len(photos)
         self._selection_status.setText(f"{count} selected")
-        self._apply_date_button.setEnabled(count > 0)
-        self._batch_gps_button.setEnabled(count > 0)
+        self._update_date_action()
+        if hasattr(self, "_batch_panel"):
+            self._batch_panel.set_photos(self._gallery.photos, photos)
         if len(photos) == 1:
             photo = photos[0]
             key = self._metadata_key(photo.path)
@@ -913,16 +1086,11 @@ class MainWindow(QMainWindow):
             self._inspected_path_key = None
         if count:
             self._date_selection_hint.setText(
-                f"The new date and time will apply to {count} selected "
-                f"photo{'s' if count != 1 else ''}."
-            )
-            self._batch_gps_hint.setText(
-                f"GPS coordinates will apply to {count} selected "
+                f"A preview will be prepared for {count} selected "
                 f"photo{'s' if count != 1 else ''}."
             )
         else:
             self._date_selection_hint.setText("Select one or more photos first.")
-            self._batch_gps_hint.setText("Select one or more photos first.")
 
     def _remove_photos(self, photos: list[PhotoRecord]) -> None:
         if not photos:
@@ -1082,6 +1250,22 @@ class MainWindow(QMainWindow):
                 f"Restored metadata from the newest backup for {result.path.name}"
             )
             return
+        if worker.kind == "gps-copy" and isinstance(result, MetadataDocument):
+            self._metadata_cache[self._metadata_key(result.path)] = result
+            if (
+                not result.values.get("gps_latitude")
+                or not result.values.get("gps_longitude")
+            ):
+                self._gps_editor.set_location_status(
+                    f"{result.path.name} does not contain GPS coordinates.",
+                    is_error=True,
+                )
+                return
+            self._set_editor_location_from_metadata(result)
+            self._gps_editor.set_location_status(
+                f"GPS copied from {result.path.name}. Apply it to save."
+            )
+            return
         self._metadata_task_failed(worker, "The metadata operation returned an invalid result.")
 
     def _metadata_task_failed(self, worker: _MetadataTask, message: str) -> None:
@@ -1095,6 +1279,12 @@ class MainWindow(QMainWindow):
                     f"Could not load metadata: {message}"
                 )
                 self._status_label.setText(f"Metadata read failed: {message}")
+            return
+        if worker.kind == "gps-copy":
+            self._gps_editor.set_location_status(
+                f"Could not read the GPS source: {message}", is_error=True
+            )
+            self._status_label.setText(f"GPS copy failed: {message}")
             return
         if self._active_metadata_dialog is not None:
             self._active_metadata_dialog.setEnabled(True)
@@ -1119,6 +1309,7 @@ class MainWindow(QMainWindow):
         selected = self._gallery.selected_photos
         if len(selected) == 1 and self._metadata_key(selected[0].path) == self._metadata_key(metadata.path):
             self._inspector.set_metadata(metadata)
+            self._set_editor_location_from_metadata(metadata)
 
     def _photo_for_path(self, path: Path) -> PhotoRecord | None:
         key = self._metadata_key(path)
@@ -1163,9 +1354,21 @@ class MainWindow(QMainWindow):
             if key in fields:
                 setattr(photo, attribute, values[key])
         if "gps_latitude" in fields:
-            photo.latitude = float(values["gps_latitude"]) if values["gps_latitude"] else None
+            try:
+                photo.latitude = (
+                    float(values["gps_latitude"]) if values["gps_latitude"] else None
+                )
+            except ValueError:
+                logger.warning("Ignoring invalid latitude metadata for %s", photo.path)
+                photo.latitude = None
         if "gps_longitude" in fields:
-            photo.longitude = float(values["gps_longitude"]) if values["gps_longitude"] else None
+            try:
+                photo.longitude = (
+                    float(values["gps_longitude"]) if values["gps_longitude"] else None
+                )
+            except ValueError:
+                logger.warning("Ignoring invalid longitude metadata for %s", photo.path)
+                photo.longitude = None
         if fields & {"datetime_original", "create_date"}:
             capture_date = values["datetime_original"] or values["create_date"]
             photo.captured_at = None
@@ -1176,34 +1379,422 @@ class MainWindow(QMainWindow):
                 except ValueError:
                     continue
 
-    def _apply_capture_date(self) -> None:
+    def _preview_date_correction(self) -> None:
         photos = self._gallery.selected_photos
         if not photos:
             self._show_information("Select one or more photos first.")
             return
-        timestamp = self._date_time_edit.dateTime().toPython()
-        for photo in photos:
-            photo.captured_at = timestamp
-        self._gallery.refresh_cards()
-        self._status_label.setText(
-            f"Updated capture date for {len(photos)} photo(s) in this session only"
+        try:
+            correction = DateTimeCorrection(
+                hours=self._date_hours.value(),
+                minutes=self._date_minutes.value(),
+                seconds=self._date_seconds.value(),
+                set_timestamp=(
+                    self._exact_timestamp.dateTime().toString("yyyy-MM-dd HH:mm:ss")
+                    if self._set_exact_timestamp.isChecked()
+                    else None
+                ),
+                timezone_offset=(
+                    self._date_timezone_offset.text().strip()
+                    if self._date_timezone_enabled.isChecked()
+                    else None
+                ),
+            )
+        except ValueError as error:
+            QMessageBox.warning(self, "Invalid timezone offset", str(error))
+            return
+        if (correction.delta.total_seconds() == 0 and correction.timezone_offset is None
+                and correction.set_timestamp is None):
+            self._show_information("Enter a time correction or enable a timezone offset.")
+            return
+        paths = [photo.path for photo in photos]
+        busy = [path for path in paths if self._metadata_key(path) in self._metadata_busy_paths]
+        if busy:
+            self._show_information(
+                "A metadata operation is already running for "
+                + ", ".join(path.name for path in busy) + "."
+            )
+            return
+        self._metadata_busy_paths.update(self._metadata_key(path) for path in paths)
+        task = _DateTimePreviewTask(paths, self._metadata_service, correction)
+        self._date_time_workers.append(task)
+        task.signals.completed.connect(
+            lambda result, worker=task: self._date_time_preview_completed(worker, result)
         )
+        self._apply_date_button.setEnabled(False)
+        self._status_label.setText("Reading timestamps for preview…")
+        QThreadPool.globalInstance().start(task)
 
-    def _apply_batch_gps(self) -> None:
-        photos = self._gallery.selected_photos
-        if not photos:
-            self._show_information("Select one or more photos first.")
+    def _date_time_preview_completed(self, task: _DateTimePreviewTask, result: object) -> None:
+        if task in self._date_time_workers:
+            self._date_time_workers.remove(task)
+        if not isinstance(result, tuple) or len(result) != 2:
+            self._release_date_time_paths(task.paths)
+            self._show_information("Could not prepare the date/time preview.")
             return
-        latitude = self._batch_latitude.value()
-        longitude = self._batch_longitude.value()
-        for photo in photos:
-            photo.latitude = latitude
-            photo.longitude = longitude
+        correction, raw_results = result
+        if not isinstance(correction, DateTimeCorrection) or not isinstance(raw_results, list):
+            self._release_date_time_paths(task.paths)
+            self._show_information("Could not prepare the date/time preview.")
+            return
+        failures = [
+            (path, error) for path, document, _changes, error in raw_results
+            if error or not isinstance(document, MetadataDocument)
+        ]
+        if failures:
+            self._release_date_time_paths(task.paths)
+            details = "\n".join(f"{path.name}: {error or 'metadata unavailable'}" for path, error in failures[:8])
+            QMessageBox.warning(
+                self, "Preview could not be completed",
+                "No files were changed because timestamps could not be read for every selected photo.",
+            )
+            self._status_label.setText(details)
+            return
+        entries = [
+            (path, document, changes)
+            for path, document, changes, _error in raw_results
+            if isinstance(document, MetadataDocument) and changes
+        ]
+        if not entries:
+            self._release_date_time_paths(task.paths)
+            self._show_information("The selected timestamps already match this correction.")
+            return
+        details: list[str] = []
+        for path, document, _changes in entries:
+            details.append(path.name)
+            details.extend(f"  {line}" for line in correction.preview_lines(document))
+        box = QMessageBox(self)
+        box.setWindowTitle("Confirm date and time correction")
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setText(f"Apply the previewed correction to {len(entries)} photo(s)?")
+        box.setInformativeText(
+            "Original timestamps are shifted as local wall-clock values. "
+            "Timezone offsets are metadata labels; no UTC conversion is performed. "
+            "GPS date and time tags remain unchanged. Each file will be backed up and verified."
+        )
+        box.setDetailedText("\n".join(details))
+        box.setStandardButtons(
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel
+        )
+        box.setDefaultButton(QMessageBox.StandardButton.Cancel)
+        if box.exec() != QMessageBox.StandardButton.Yes:
+            self._release_date_time_paths(task.paths)
+            self._status_label.setText("Date/time correction cancelled; no files changed.")
+            self._update_date_action()
+            return
+        writer = _DateTimeWriteTask(entries, self._metadata_service)
+        self._date_time_workers.append(writer)
+        writer.signals.progress.connect(self._date_time_write_progress)
+        writer.signals.completed.connect(
+            lambda outcome, worker=writer: self._date_time_write_completed(worker, outcome)
+        )
+        self._progress_bar.setRange(0, len(entries))
+        self._progress_bar.setValue(0)
+        self._progress_bar.setVisible(True)
+        self._status_label.setText("Applying backed up and verified date/time corrections…")
+        QThreadPool.globalInstance().start(writer)
+
+    def _date_time_write_progress(self, current: int, total: int) -> None:
+        self._progress_bar.setRange(0, total)
+        self._progress_bar.setValue(current)
+        self._status_label.setText(f"Date/time correction · {current} of {total} photo(s)")
+
+    def _date_time_write_completed(self, task: _DateTimeWriteTask, result: object) -> None:
+        if task in self._date_time_workers:
+            self._date_time_workers.remove(task)
+        self._progress_bar.setVisible(False)
+        entries = task.entries
+        self._release_date_time_paths([path for path, _document, _changes in entries])
+        outcomes = result[1] if isinstance(result, tuple) and len(result) == 2 else []
+        successes = 0
+        failures: list[str] = []
+        for path, outcome in outcomes:
+            if not isinstance(path, Path) or not isinstance(outcome, MetadataWriteResult):
+                if isinstance(path, Path):
+                    failures.append(f"{path.name}: {outcome}")
+                continue
+            successes += 1
+            self._metadata_cache[self._metadata_key(path)] = outcome.document
+            photo = self._photo_for_path(path)
+            if photo is not None:
+                self._sync_photo_summary(photo, outcome.document, set(outcome.modified_fields))
+            selected = self._gallery.selected_photos
+            if len(selected) == 1 and self._metadata_key(selected[0].path) == self._metadata_key(path):
+                self._inspector.set_metadata(outcome.document)
         self._gallery.refresh_cards()
         self._update_library_views()
         self._status_label.setText(
-            f"Updated GPS for {len(photos)} photo(s) in this session only"
+            f"Date/time correction complete · {successes} of {len(entries)} photo(s) saved and verified"
         )
+        if failures:
+            QMessageBox.warning(
+                self, "Some date/time corrections failed",
+                f"{successes} of {len(entries)} photo(s) completed.\n\n" + "\n".join(failures[:8]),
+            )
+
+    def _release_date_time_paths(self, paths: list[Path]) -> None:
+        for path in paths:
+            self._metadata_busy_paths.discard(self._metadata_key(path))
+        self._update_date_action()
+
+    def _choose_batch_output(self) -> None:
+        directory = QFileDialog.getExistingDirectory(
+            self, "Choose batch output directory", str(Path.home())
+        )
+        if directory:
+            self._batch_panel.set_output_directory(Path(directory))
+
+    def _build_batch_jobs(self) -> list[BatchJob]:
+        panel = self._batch_panel
+        photos = panel.selected_photos()
+        if not photos:
+            raise ValueError("Select one or more photos in the Photo Library first.")
+        operation = panel.operation
+        if operation == "export" and not panel.output_enabled.isChecked():
+            raise ValueError("Enable a separate output directory for export.")
+        output_root = None
+        if panel.output_enabled.isChecked():
+            output_text = panel.output_path.text().strip()
+            if not output_text:
+                raise ValueError("Choose an output directory first.")
+            output_root = Path(output_text)
+        changes_by_path: dict[str, dict[str, str]] = {}
+        date_correction: DateTimeCorrection | None = None
+        copy_from: Path | None = None
+
+        if operation == "gps_same":
+            coordinates = GPSCoordinates(
+                panel.latitude.value(), panel.longitude.value()
+            )
+            same_changes = coordinates.to_metadata_changes()
+            changes_by_path = {str(photo.path): same_changes for photo in photos}
+        elif operation == "gps_per_photo":
+            coordinates = panel.coordinates_by_path()
+            for photo in photos:
+                latitude, longitude = coordinates.get(str(photo.path), ("", ""))
+                parsed = GPSCoordinates.from_text(latitude, longitude)
+                changes_by_path[str(photo.path)] = parsed.to_metadata_changes()
+        elif operation == "date_time":
+            date_correction = DateTimeCorrection(
+                hours=panel.date_hours.value(),
+                minutes=panel.date_minutes.value(),
+                seconds=panel.date_seconds.value(),
+                set_timestamp=(
+                    panel.exact_timestamp.dateTime().toString("yyyy-MM-dd HH:mm:ss")
+                    if panel.set_exact_timestamp.isChecked()
+                    else None
+                ),
+            )
+            if date_correction.delta.total_seconds() == 0 and date_correction.set_timestamp is None:
+                raise ValueError("Enter a date/time correction or choose an exact timestamp.")
+        elif operation == "copyright":
+            value = panel.copyright_input.text()
+            changes_by_path = {str(photo.path): {"copyright": value} for photo in photos}
+        elif operation == "description":
+            value = panel.description_input.text()
+            changes_by_path = {
+                str(photo.path): {"image_description": value} for photo in photos
+            }
+        elif operation == "keywords":
+            value = panel.keywords_input.toPlainText()
+            changes_by_path = {str(photo.path): {"keywords": value} for photo in photos}
+        elif operation == "copy_metadata":
+            source = panel.copy_source.currentData()
+            if not source:
+                raise ValueError("Import another photo to use as a metadata source.")
+            copy_from = Path(str(source))
+
+        jobs: list[BatchJob] = []
+        used_targets: set[str] = set()
+        for index, photo in enumerate(photos, start=1):
+            output_path = None
+            if output_root is not None:
+                candidate = output_root / f"{index:04d}_{photo.path.name}"
+                while (
+                    str(candidate.resolve()).casefold() in used_targets
+                    or (candidate.exists() and str(candidate.resolve()).casefold()
+                        not in self._batch_processor._owned_outputs)
+                ):
+                    candidate = candidate.with_name(f"{index:04d}_{candidate.name}")
+                used_targets.add(str(candidate.resolve()).casefold())
+                output_path = candidate
+            jobs.append(
+                BatchJob(
+                    source_path=photo.path,
+                    changes=changes_by_path.get(str(photo.path), {}),
+                    remove_gps=operation == "remove_gps",
+                    copy_metadata_from=copy_from,
+                    output_path=output_path,
+                    date_time_correction=date_correction,
+                )
+            )
+        return jobs
+
+    def _start_batch_processing(self) -> None:
+        if self._batch_worker is not None:
+            return
+        try:
+            jobs = self._build_batch_jobs()
+        except ValueError as error:
+            QMessageBox.warning(self, "Batch settings", str(error))
+            return
+        locked = {
+            self._metadata_key(job.source_path) for job in jobs
+        } | {
+            self._metadata_key(job.copy_metadata_from)
+            for job in jobs if job.copy_metadata_from is not None
+        }
+        busy = locked & self._metadata_busy_paths
+        if busy:
+            self._show_information("Wait for current metadata operations to finish before starting this batch.")
+            return
+        target_summary = (
+            f"copies in {self._batch_panel.output_path.text()}"
+            if self._batch_panel.output_enabled.isChecked()
+            else "the selected source files (backups will be created)"
+        )
+        answer = QMessageBox.question(
+            self,
+            "Start batch processing?",
+            f"Process {len(jobs)} photo(s) and write results to {target_summary}?\n\n"
+            "Each file is processed independently. Cancel takes effect after the active file is verified or restored.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Cancel,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        self._run_batch_jobs(jobs)
+
+    def _run_batch_jobs(self, jobs: list[BatchJob], clear_log: bool = True) -> None:
+        if not jobs:
+            self._show_information("There are no failed or remaining files to retry.")
+            return
+        locked = {
+            self._metadata_key(job.source_path) for job in jobs
+        } | {
+            self._metadata_key(job.copy_metadata_from)
+            for job in jobs if job.copy_metadata_from is not None
+        }
+        self._batch_locked_paths = locked
+        self._metadata_busy_paths.update(locked)
+        self._batch_failed_count = 0
+        if clear_log:
+            self._batch_panel.log.clear()
+        self._batch_panel.set_progress(0, len(jobs), 0)
+        self._batch_panel.set_retry_available(False)
+        worker = BatchWorker(self._batch_processor, jobs)
+        self._batch_worker = worker
+        worker.signals.progress.connect(self._batch_progress)
+        worker.signals.completed.connect(
+            lambda summary, task=worker: self._batch_completed(task, summary)
+        )
+        self._batch_panel.set_running(True)
+        self._status_label.setText(f"Batch processing {len(jobs)} photo(s)…")
+        QThreadPool.globalInstance().start(worker)
+
+    def _batch_progress(self, completed: int, total: int, value: object) -> None:
+        if isinstance(value, BatchFileResult):
+            if not value.success:
+                self._batch_failed_count += 1
+            status = "OK" if value.success else "FAILED"
+            self._batch_panel.add_log(
+                f"{status} · {value.job.source_path.name} · "
+                f"{value.message or ('Export target: ' + str(value.job.target_path))}"
+            )
+        self._batch_panel.set_progress(completed, total, self._batch_failed_count)
+
+    def _cancel_batch_processing(self) -> None:
+        if self._batch_worker is not None:
+            self._batch_worker.cancel()
+            self._batch_panel.cancel_button.setEnabled(False)
+            self._batch_panel.add_log(
+                "Cancel requested · waiting for the active file to finish or restore."
+            )
+
+    def _batch_completed(self, worker: BatchWorker, value: object) -> None:
+        if worker is not self._batch_worker:
+            return
+        self._batch_worker = None
+        for key in self._batch_locked_paths:
+            self._metadata_busy_paths.discard(key)
+        self._batch_locked_paths.clear()
+        self._batch_panel.set_running(False)
+        if not isinstance(value, BatchSummary):
+            self._status_label.setText("Batch processing returned an invalid result.")
+            return
+        self._batch_summary = value
+        retry_jobs = [item.job for item in value.failed_results] + list(value.pending_jobs)
+        self._batch_retry_jobs = retry_jobs
+        self._batch_panel.set_progress(
+            value.completed_files, value.total_files, value.failed_files
+        )
+        self._batch_panel.set_retry_available(bool(retry_jobs))
+        for pending in value.pending_jobs:
+            self._batch_panel.add_log(
+                f"NOT STARTED · {pending.source_path.name} · batch was cancelled before this file."
+            )
+        if value.cancelled:
+            self._batch_panel.add_log(
+                f"Cancelled · {value.completed_files} attempted, "
+                f"{value.failed_files} failed, {len(value.pending_jobs)} not started."
+            )
+        for item in value.results:
+            if item.success and item.write_result is not None and item.job.output_path is None:
+                photo = self._photo_for_path(item.job.source_path)
+                if photo is not None:
+                    self._metadata_cache[self._metadata_key(photo.path)] = item.write_result.document
+                    self._sync_photo_summary(
+                        photo,
+                        item.write_result.document,
+                        set(item.write_result.modified_fields),
+                    )
+        self._gallery.refresh_cards()
+        self._update_library_views()
+        self._status_label.setText(
+            f"Batch complete · {value.successful_files} succeeded, "
+            f"{value.failed_files} failed, {len(value.pending_jobs)} not started"
+        )
+        if value.failed_files:
+            QMessageBox.warning(
+                self,
+                "Batch completed with errors",
+                f"{value.successful_files} succeeded and {value.failed_files} failed. "
+                "Use Retry failed / remaining or save the error report for details.",
+            )
+
+    def _retry_batch_processing(self) -> None:
+        self._run_batch_jobs(list(self._batch_retry_jobs), clear_log=False)
+
+    def _save_batch_error_report(self) -> None:
+        summary = self._batch_summary
+        if summary is None:
+            return
+        filename, _ = QFileDialog.getSaveFileName(
+            self, "Save batch error report", str(Path.home() / "geotag-batch-report.csv"),
+            "CSV files (*.csv)",
+        )
+        if not filename:
+            return
+        destination = Path(filename)
+        if destination.suffix.lower() != ".csv":
+            destination = destination.with_suffix(".csv")
+        try:
+            with destination.open("w", newline="", encoding="utf-8-sig") as stream:
+                writer = csv.writer(stream)
+                writer.writerow(("status", "source", "target", "message"))
+                for item in summary.results:
+                    writer.writerow((
+                        "success" if item.success else "failed",
+                        str(item.job.source_path),
+                        str(item.job.target_path),
+                        item.message,
+                    ))
+                for job in summary.pending_jobs:
+                    writer.writerow(("not started", str(job.source_path), str(job.target_path), "Cancelled before processing"))
+        except OSError as error:
+            QMessageBox.critical(self, "Report export failed", str(error))
+            return
+        self._batch_panel.add_log(f"Error report saved · {destination}")
 
     def _export_metadata(self) -> None:
         if not self._gallery.photos:
@@ -1282,19 +1873,10 @@ class MainWindow(QMainWindow):
             self._dashboard_stats["photos"].setText(str(len(photos)))
             self._dashboard_stats["located"].setText(str(len(located)))
             self._dashboard_stats["cameras"].setText(str(camera_count))
-        if hasattr(self, "_gps_table"):
-            self._gps_table.setRowCount(len(located))
-            for row, photo in enumerate(located):
-                values = (
-                    photo.path.name,
-                    photo.camera,
-                    f"{photo.latitude:.6f}",
-                    f"{photo.longitude:.6f}",
-                )
-                for column, value in enumerate(values):
-                    cell = QTableWidgetItem(value)
-                    cell.setData(Qt.ItemDataRole.UserRole, str(photo.path))
-                    self._gps_table.setItem(row, column, cell)
+        if hasattr(self, "_gps_editor"):
+            selected = self._gallery.selected_photos
+            self._gps_editor.set_photos(photos, selected)
+            self._map_panel.set_photos(photos, selected)
         if hasattr(self, "_camera_table"):
             counts: dict[str, int] = {}
             for photo in photos:
@@ -1307,24 +1889,324 @@ class MainWindow(QMainWindow):
                 self._camera_table.setItem(row, 0, camera_cell)
                 self._camera_table.setItem(row, 1, count_cell)
 
-    def _gps_table_selection_changed(self) -> None:
-        selected = self._gps_table.selectedItems()
-        self._open_map_button.setEnabled(bool(selected))
+    def _gps_editor_coordinates_changed(self, value: object) -> None:
+        coordinates = value if isinstance(value, GPSCoordinates) else None
+        self._map_panel.set_edited_location(coordinates)
 
-    def _open_selected_map_location(self) -> None:
-        selected = self._gps_table.selectedItems()
-        if not selected:
-            self._show_information("Select a geotagged photo first.")
+    def _map_coordinates_selected(self, latitude: float, longitude: float) -> None:
+        current = self._gps_editor.coordinates
+        altitude = current.altitude if current is not None else None
+        try:
+            coordinates = GPSCoordinates(latitude, longitude, altitude)
+        except ValueError as error:
+            self._gps_editor.set_location_status(str(error), is_error=True)
             return
-        row = selected[0].row()
-        latitude = self._gps_table.item(row, 2).text()
-        longitude = self._gps_table.item(row, 3).text()
-        url = (
-            "https://www.openstreetmap.org/?mlat="
-            f"{latitude}&mlon={longitude}#map=15/{latitude}/{longitude}"
+        self._gps_editor.set_coordinates(
+            coordinates.latitude,
+            coordinates.longitude,
+            coordinates.altitude,
         )
-        if not webbrowser.open(url):
-            self._show_information("Could not open OpenStreetMap in your browser.")
+
+    def _set_editor_location_from_metadata(self, metadata: MetadataDocument) -> None:
+        values = metadata.values
+        latitude_text = values.get("gps_latitude", "")
+        longitude_text = values.get("gps_longitude", "")
+        if not latitude_text or not longitude_text:
+            self._gps_editor.set_coordinates(None, None)
+            self._gps_editor.set_address("")
+            return
+        try:
+            coordinates = GPSCoordinates(
+                float(latitude_text),
+                float(longitude_text),
+                float(values["gps_altitude"]) if values.get("gps_altitude") else None,
+            )
+        except (ValueError, KeyError) as error:
+            logger.warning(
+                "Could not display GPS metadata for %s: %s", metadata.path, error
+            )
+            self._gps_editor.set_coordinates(None, None)
+            self._gps_editor.set_location_status(
+                "The photo contains invalid GPS coordinates.", is_error=True
+            )
+            return
+        self._gps_editor.set_coordinates(
+            coordinates.latitude,
+            coordinates.longitude,
+            coordinates.altitude,
+        )
+        self._gps_editor.set_address("")
+
+    def _select_photo_from_map(self, path_text: str) -> None:
+        photo = self._photo_for_path(Path(path_text))
+        if photo is None:
+            self._status_label.setText(
+                "The selected map marker is no longer in the photo library."
+            )
+            return
+        self._search_input.clear()
+        if self._gallery.select_photo(photo.path):
+            self.navigate_to("library")
+
+    def _map_panel_zoom_to_selected(self) -> None:
+        self._map_panel.zoom_to_selected()
+
+    def _search_gps_place(self, query: str) -> None:
+        self._start_gps_lookup(
+            "search",
+            self._gps_editor.coordinates,
+            lambda search_text=query: self._geocoding_service.search(search_text),
+        )
+
+    def _reverse_geocode_location(self, value: object) -> None:
+        if not isinstance(value, GPSCoordinates):
+            self._gps_editor.set_location_status(
+                "Select valid coordinates before looking up an address.",
+                is_error=True,
+            )
+            return
+        self._start_gps_lookup(
+            "reverse",
+            value,
+            lambda coordinates=value: self._geocoding_service.reverse(coordinates),
+        )
+
+    def _start_gps_lookup(
+        self,
+        kind: str,
+        context: object,
+        operation: Callable[[], object],
+    ) -> None:
+        self._gps_lookup_generation += 1
+        worker = _GpsLookupTask(
+            kind,
+            self._gps_lookup_generation,
+            context,
+            operation,
+        )
+        self._gps_lookup_workers.append(worker)
+        worker.signals.completed.connect(
+            lambda result, task=worker: self._gps_lookup_completed(task, result)
+        )
+        worker.signals.failed.connect(
+            lambda message, task=worker: self._gps_lookup_failed(task, message)
+        )
+        QThreadPool.globalInstance().start(worker)
+
+    def _gps_lookup_completed(self, worker: _GpsLookupTask, result: object) -> None:
+        if worker in self._gps_lookup_workers:
+            self._gps_lookup_workers.remove(worker)
+        if worker.generation != self._gps_lookup_generation:
+            return
+        if worker.context != self._gps_editor.coordinates:
+            self._gps_editor.set_location_status(
+                "Coordinates changed before the lookup finished; result discarded.",
+                is_error=True,
+            )
+            return
+        if worker.kind == "search" and isinstance(result, GeocodedPlace):
+            coordinates = result.coordinates
+            self._gps_editor.set_coordinates(
+                coordinates.latitude,
+                coordinates.longitude,
+                coordinates.altitude,
+                result.address,
+            )
+            self._map_panel.set_edited_location(coordinates, zoom=True)
+            self._gps_editor.set_location_status("Place found.")
+            return
+        if worker.kind == "reverse" and isinstance(result, str):
+            self._gps_editor.set_address(result)
+            self._gps_editor.set_location_status("Address found.")
+            return
+        self._gps_lookup_failed(
+            worker, "The place search returned an invalid result."
+        )
+
+    def _gps_lookup_failed(self, worker: _GpsLookupTask, message: str) -> None:
+        if worker in self._gps_lookup_workers:
+            self._gps_lookup_workers.remove(worker)
+        if worker.generation != self._gps_lookup_generation:
+            return
+        if worker.context != self._gps_editor.coordinates:
+            return
+        self._gps_editor.set_location_status(message, is_error=True)
+        self._status_label.setText(f"GPS lookup failed: {message}")
+
+    def _copy_gps_from_photo(self, path_value: object) -> None:
+        if not isinstance(path_value, Path):
+            self._gps_editor.set_location_status(
+                "The selected GPS source is invalid.", is_error=True
+            )
+            return
+        self._start_metadata_task(
+            path_value,
+            "gps-copy",
+            lambda source=path_value: self._metadata_service.load(source),
+        )
+
+    def _apply_gps_coordinates(self, value: object) -> None:
+        if not isinstance(value, GPSCoordinates):
+            self._show_information("Enter or select valid GPS coordinates first.")
+            return
+        photos = self._gallery.selected_photos
+        if not photos:
+            self._show_information("Select one or more target photos first.")
+            return
+        self._start_gps_batch(
+            "apply GPS",
+            photos,
+            lambda path, coordinates=value: self._write_gps_to_path(path, coordinates),
+        )
+
+    def _write_gps_to_path(
+        self,
+        path: Path,
+        coordinates: GPSCoordinates,
+    ) -> MetadataWriteResult:
+        original = self._metadata_service.load(path)
+        return self._metadata_service.write(
+            path,
+            original,
+            coordinates.to_metadata_changes(),
+        )
+
+    def _remove_gps_coordinates(self) -> None:
+        photos = self._gallery.selected_photos
+        if not photos:
+            self._show_information("Select one or more target photos first.")
+            return
+        answer = QMessageBox.question(
+            self,
+            "Remove GPS metadata?",
+            f"Remove GPS metadata from {len(photos)} selected photo(s)?\n\n"
+            "Each photo is backed up and verified. Other metadata is preserved.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Cancel,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        self._start_gps_batch(
+            "remove GPS",
+            photos,
+            self._remove_gps_from_path,
+        )
+
+    def _remove_gps_from_path(self, path: Path) -> MetadataWriteResult:
+        original = self._metadata_service.load(path)
+        return self._metadata_service.remove_gps(path, original)
+
+    def _start_gps_batch(
+        self,
+        kind: str,
+        photos: list[PhotoRecord],
+        operation: Callable[[Path], MetadataWriteResult],
+    ) -> None:
+        if self._workers:
+            self._show_information(
+                "Wait for the current photo import to finish before editing GPS."
+            )
+            return
+        paths = [photo.path for photo in photos]
+        busy = [
+            path
+            for path in paths
+            if self._metadata_key(path) in self._metadata_busy_paths
+        ]
+        if busy:
+            self._show_information(
+                "A metadata operation is already running for "
+                + ", ".join(path.name for path in busy)
+                + "."
+            )
+            return
+        self._metadata_busy_paths.update(self._metadata_key(path) for path in paths)
+        worker = _GpsBatchTask(kind, paths, operation)
+        self._gps_batch_workers.append(worker)
+        worker.signals.progress.connect(
+            lambda current, total, task=worker: self._gps_batch_progress(
+                task, current, total
+            )
+        )
+        worker.signals.completed.connect(
+            lambda outcomes, task=worker: self._gps_batch_completed(task, outcomes)
+        )
+        self._progress_bar.setRange(0, len(paths))
+        self._progress_bar.setValue(0)
+        self._progress_bar.setVisible(True)
+        self._status_label.setText(f"{kind.capitalize()} · preparing verified writes…")
+        QThreadPool.globalInstance().start(worker)
+
+    def _gps_batch_progress(
+        self,
+        worker: _GpsBatchTask,
+        current: int,
+        total: int,
+    ) -> None:
+        self._progress_bar.setRange(0, total)
+        self._progress_bar.setValue(current)
+        self._status_label.setText(
+            f"{worker.kind.capitalize()} · {current} of {total} photo(s)"
+        )
+
+    def _gps_batch_completed(
+        self,
+        worker: _GpsBatchTask,
+        result: object,
+    ) -> None:
+        if worker in self._gps_batch_workers:
+            self._gps_batch_workers.remove(worker)
+        self._progress_bar.setVisible(False)
+        outcomes = (
+            result[1]
+            if isinstance(result, tuple) and len(result) == 2
+            else []
+        )
+        for path in worker.paths:
+            self._metadata_busy_paths.discard(self._metadata_key(path))
+        failures: list[tuple[Path, str]] = []
+        successful = 0
+        for item in outcomes:
+            if not isinstance(item, tuple) or len(item) != 2:
+                continue
+            path, outcome = item
+            if not isinstance(path, Path):
+                continue
+            if not isinstance(outcome, MetadataWriteResult):
+                failures.append((path, str(outcome)))
+                continue
+            successful += 1
+            metadata = outcome.document
+            self._metadata_cache[self._metadata_key(path)] = metadata
+            photo = self._photo_for_path(path)
+            if photo is not None:
+                self._sync_photo_summary(
+                    photo,
+                    metadata,
+                    set(outcome.modified_fields),
+                )
+            selected = self._gallery.selected_photos
+            if len(selected) == 1 and self._metadata_key(selected[0].path) == self._metadata_key(path):
+                self._inspector.set_metadata(metadata)
+                self._set_editor_location_from_metadata(metadata)
+        self._gallery.refresh_cards()
+        self._update_library_views()
+        total = len(worker.paths)
+        self._status_label.setText(
+            f"{worker.kind.capitalize()} complete · {successful} of {total} "
+            "photo(s) saved with backup and verification"
+        )
+        if failures:
+            details = "\n".join(
+                f"• {path.name}: {message}" for path, message in failures[:5]
+            )
+            if len(failures) > 5:
+                details += f"\n… and {len(failures) - 5} more failure(s)."
+            QMessageBox.warning(
+                self,
+                "Some GPS changes failed",
+                f"{successful} of {total} photo(s) completed successfully.\n\n{details}",
+            )
 
     def _camera_table_selection_changed(self) -> None:
         self._show_camera_button.setEnabled(bool(self._camera_table.selectedItems()))

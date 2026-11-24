@@ -28,6 +28,10 @@ class _MemoryExifTool:
         if self.ignore_writes:
             path.write_bytes(b"partially modified")
             return
+        if updates.get("GPS:all") == "":
+            for tag in list(self.tags):
+                if tag.startswith("GPS"):
+                    self.tags.pop(tag, None)
         tag_names = {
             tag.rsplit(":", 1)[-1]: value for tag, value in updates.items()
         }
@@ -148,6 +152,36 @@ class MetadataServiceTests(unittest.TestCase):
         self.assertEqual(self.exiftool.tags["GPSAltitudeRef"], "1")
         self.assertEqual(self.exiftool.tags["Keywords"], ["coast", "cliffs"])
 
+    def test_remove_gps_backs_up_verifies_and_preserves_non_gps_metadata(self) -> None:
+        self.exiftool.tags.update(
+            {
+                "GPSLatitude": 40.7,
+                "GPSLatitudeRef": "N",
+                "GPSLongitude": 74.0,
+                "GPSLongitudeRef": "W",
+                "GPSAltitude": 10,
+                "GPSAltitudeRef": "0",
+                "GPSImgDirection": 120,
+                "GPSImgDirectionRef": "T",
+                "GPSDateStamp": "2024:07:08",
+                "GPSTimeStamp": "09:10:11",
+            }
+        )
+        original = self.service.load(self.photo_path)
+
+        result = self.service.remove_gps(self.photo_path, original)
+
+        self.assertTrue(
+            all(not key.startswith("GPS") for key in self.exiftool.tags)
+        )
+        self.assertEqual(result.document.values["gps_latitude"], "")
+        self.assertEqual(result.document.values["gps_longitude"], "")
+        self.assertEqual(self.exiftool.tags["Make"], "Example Camera Co.")
+        self.assertEqual(self.exiftool.tags["UnknownPrivateTag"], "Preserve me")
+        self.assertIsNotNone(result.backup_path)
+        self.assertEqual(result.backup_path.read_bytes(), b"original JPEG bytes")
+        self.assertIn("XMP-exif:GPSLatitude", self.exiftool.writes[0])
+
     def test_write_validated_date_fields_in_exif_format(self) -> None:
         original = self.service.load(self.photo_path)
         changes = dict(original.values)
@@ -158,6 +192,7 @@ class MetadataServiceTests(unittest.TestCase):
                 "modify_date": "2024-07-08 09:10:11",
                 "offset_time_original": "+02:00",
                 "offset_time_digitized": "+02:00",
+                "offset_time": "+02:00",
                 "gps_date_stamp": "2024-07-08",
                 "gps_time_stamp": "09:10:11",
             }
@@ -170,6 +205,7 @@ class MetadataServiceTests(unittest.TestCase):
         self.assertEqual(self.exiftool.tags["CreateDate"], "2024:07:08 09:10:11")
         self.assertEqual(self.exiftool.tags["ModifyDate"], "2024:07:08 09:10:11")
         self.assertEqual(self.exiftool.tags["GPSDateStamp"], "2024:07:08")
+        self.assertEqual(self.exiftool.tags["OffsetTime"], "+02:00")
 
     def test_unverified_write_restores_exact_original_file_bytes(self) -> None:
         original = self.service.load(self.photo_path)

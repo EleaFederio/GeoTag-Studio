@@ -166,6 +166,55 @@ QComboBox:focus {
     border: 1px solid #398fe8;
 }
 
+#gpsEditorPanel {
+    background-color: #111d2b;
+    border: 1px solid #1e2d40;
+    border-radius: 9px;
+}
+
+#gpsCoordinateDisplay {
+    background-color: #14243a;
+    border: 1px solid #243b57;
+    border-radius: 7px;
+    color: #a8d0fb;
+    font-size: 11px;
+    font-weight: 650;
+    padding: 10px;
+}
+
+#gpsAddress {
+    color: #9eafc3;
+    font-size: 9px;
+}
+
+#gpsValidationMessage {
+    color: #8193aa;
+    font-size: 9px;
+}
+
+#gpsValidationMessage[error="true"] {
+    color: #efa2b0;
+}
+
+#gpsAttribution {
+    color: #74859b;
+    font-size: 8px;
+}
+
+#gpsMapPanel {
+    background-color: #101a28;
+    border: 1px solid #1e2d40;
+    border-radius: 9px;
+}
+
+#mapStatus {
+    background-color: #111d2b;
+    border-top: 1px solid #1e2d40;
+    color: #8193aa;
+    font-size: 9px;
+    padding: 6px 10px;
+}
+
 #toolbarPrimaryButton {
     background-color: #277fd8;
     border: 1px solid #398fe4;

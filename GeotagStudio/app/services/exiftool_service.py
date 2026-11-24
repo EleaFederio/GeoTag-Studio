@@ -39,6 +39,7 @@ METADATA_TAGS = (
     "ModifyDate",
     "OffsetTimeOriginal",
     "OffsetTimeDigitized",
+    "OffsetTime",
     "Artist",
     "Software",
     "GPSLatitude",

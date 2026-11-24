@@ -64,11 +64,12 @@ METADATA_FIELDS = (
     MetadataField("modify_date", "ModifyDate", "Date"),
     MetadataField("offset_time_original", "OffsetTimeOriginal", "Date"),
     MetadataField("offset_time_digitized", "OffsetTimeDigitized", "Date"),
+    MetadataField("offset_time", "OffsetTime (modified date)", "Date"),
 )
 
 _FIELDS_BY_KEY = {field.key: field for field in METADATA_FIELDS}
 _DATE_FIELDS = {"datetime_original", "create_date", "modify_date"}
-_OFFSET_FIELDS = {"offset_time_original", "offset_time_digitized"}
+_OFFSET_FIELDS = {"offset_time_original", "offset_time_digitized", "offset_time"}
 _NUMERIC_FIELDS = {
     "aperture",
     "exposure_compensation",
@@ -77,6 +78,37 @@ _NUMERIC_FIELDS = {
     "gps_longitude",
     "gps_altitude",
 }
+_XMP_GPS_TAGS = (
+    "GPSVersionID",
+    "GPSLatitude",
+    "GPSLongitude",
+    "GPSAltitude",
+    "GPSTimeStamp",
+    "GPSSatellites",
+    "GPSStatus",
+    "GPSMeasureMode",
+    "GPSDOP",
+    "GPSSpeedRef",
+    "GPSSpeed",
+    "GPSTrackRef",
+    "GPSTrack",
+    "GPSImgDirectionRef",
+    "GPSImgDirection",
+    "GPSMapDatum",
+    "GPSDestLatitudeRef",
+    "GPSDestLatitude",
+    "GPSDestLongitudeRef",
+    "GPSDestLongitude",
+    "GPSDestBearingRef",
+    "GPSDestBearing",
+    "GPSDestDistanceRef",
+    "GPSDestDistance",
+    "GPSProcessingMethod",
+    "GPSAreaInformation",
+    "GPSDateStamp",
+    "GPSDifferential",
+    "GPSHPositioningError",
+)
 
 
 class MetadataError(RuntimeError):
@@ -212,13 +244,64 @@ class MetadataService:
                 "editing these field(s): " + ", ".join(stale_fields)
             )
 
+        return self._write_and_verify(
+            path,
+            prepared.tag_updates,
+            prepared.expected_values,
+        )
+
+    def remove_gps(
+        self,
+        path: Path,
+        original: MetadataDocument,
+    ) -> MetadataWriteResult:
+        """Remove GPS groups, back up the source, and verify GPS fields are clear."""
+        self._validate_path(path)
+        if self._path_key(original.path) != self._path_key(path):
+            raise MetadataError("The metadata snapshot belongs to a different photo.")
+        current = self.load(path)
+        gps_fields = (
+            "gps_latitude",
+            "gps_longitude",
+            "gps_altitude",
+            "gps_direction",
+            "gps_date_stamp",
+            "gps_time_stamp",
+        )
+        stale_fields = [
+            _FIELDS_BY_KEY[key].label
+            for key in gps_fields
+            if original.values.get(key, "") != current.values.get(key, "")
+        ]
+        if stale_fields:
+            raise MetadataError(
+                "The GPS metadata changed while the editor was open. Reload before "
+                "removing it: " + ", ".join(stale_fields)
+            )
+        updates = {"GPS:all": ""}
+        updates.update(
+            {f"XMP-exif:{tag}": "" for tag in _XMP_GPS_TAGS}
+        )
+        return self._write_and_verify(
+            path,
+            updates,
+            {key: "" for key in gps_fields},
+        )
+
+    def _write_and_verify(
+        self,
+        path: Path,
+        tag_updates: Mapping[str, TagValue],
+        expected_values: Mapping[str, str],
+    ) -> MetadataWriteResult:
+        """Back up a source, write selected tags, and roll back on failed verification."""
         backup_path = self._create_backup(path)
         try:
-            self.exiftool.write_tags(path, prepared.tag_updates)
+            self.exiftool.write_tags(path, tag_updates)
             verified = self.load(path)
             mismatched = [
                 _FIELDS_BY_KEY[key].label
-                for key, expected in prepared.expected_values.items()
+                for key, expected in expected_values.items()
                 if not self._values_match(key, expected, verified.values.get(key, ""))
             ]
             if mismatched:
@@ -243,7 +326,7 @@ class MetadataService:
         return MetadataWriteResult(
             document=verified,
             backup_path=backup_path,
-            modified_fields=tuple(prepared.expected_values),
+            modified_fields=tuple(expected_values),
         )
 
     def list_backups(self, path: Path) -> list[Path]:
@@ -336,6 +419,7 @@ class MetadataService:
         values["offset_time_digitized"] = self._text(
             tags.get("OffsetTimeDigitized")
         )
+        values["offset_time"] = self._text(tags.get("OffsetTime"))
         return values
 
     def _normalize_input(self, key: str, raw_value: str) -> str:
@@ -433,6 +517,7 @@ class MetadataService:
             "modify_date": "EXIF:ModifyDate",
             "offset_time_original": "EXIF:OffsetTimeOriginal",
             "offset_time_digitized": "EXIF:OffsetTimeDigitized",
+            "offset_time": "EXIF:OffsetTime",
             "gps_date_stamp": "GPS:GPSDateStamp",
             "gps_time_stamp": "GPS:GPSTimeStamp",
         }

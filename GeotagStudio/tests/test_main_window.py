@@ -24,13 +24,22 @@ from PySide6.QtCore import (
     Qt,
 )
 from PySide6.QtGui import QDragEnterEvent, QDropEvent
-from PySide6.QtWidgets import QApplication, QDialog
+from PySide6.QtWidgets import QApplication, QDialog, QMessageBox
 
 from app.main_window import MainWindow
 from app.photo_manager import PhotoRecord
-from app.services.metadata_service import METADATA_FIELDS, MetadataDocument, MetadataService
+from app.services.metadata_service import (
+    METADATA_FIELDS,
+    MetadataDocument,
+    MetadataService,
+    MetadataWriteResult,
+)
 from app.ui.metadata_editor_dialog import MetadataEditorDialog
+from app.ui.map_panel import register_map_url_scheme
 from app.ui.photo_gallery import PhotoGallery
+from app.gps_editor import GPSCoordinates
+
+register_map_url_scheme()
 
 
 class MainWindowTests(unittest.TestCase):
@@ -190,7 +199,7 @@ class MainWindowTests(unittest.TestCase):
             self.assertTrue(image_path.exists())
             self.assertEqual(self.window._gallery.photos, [])
 
-    def test_batch_gps_and_date_updates_do_not_change_source_image(self) -> None:
+    def test_batch_panel_builds_gps_job_without_modifying_source(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             image_path = Path(directory) / "original.jpg"
             Image.new("RGB", (18, 12), color=(70, 120, 170)).save(image_path)
@@ -199,19 +208,12 @@ class MainWindowTests(unittest.TestCase):
             self.window._gallery.add_photos([photo])
             self.window._gallery._list.item(0).setSelected(True)
 
-            self.window._batch_latitude.setValue(37.7749)
-            self.window._batch_longitude.setValue(-122.4194)
-            self.window._apply_batch_gps()
-            self.window._date_time_edit.setDateTime(
-                QDateTime.fromString(
-                    "2025-03-04 05:06:07", "yyyy-MM-dd HH:mm:ss"
-                )
-            )
-            self.window._apply_capture_date()
-
-            self.assertAlmostEqual(photo.latitude or 0, 37.7749)
-            self.assertAlmostEqual(photo.longitude or 0, -122.4194)
-            self.assertEqual(photo.display_capture_date, "2025-03-04 05:06")
+            self.window._batch_panel.latitude.setValue(37.7749)
+            self.window._batch_panel.longitude.setValue(-122.4194)
+            jobs = self.window._build_batch_jobs()
+            self.assertEqual(jobs[0].changes["gps_latitude"], "37.7749")
+            self.assertEqual(jobs[0].changes["gps_longitude"], "-122.4194")
+            self.assertEqual(len(self.window._batch_panel.OPERATIONS), 9)
             self.assertEqual(image_path.read_bytes(), original_bytes)
 
     def test_metadata_editor_shows_original_values_and_validates_edits(self) -> None:
@@ -288,6 +290,101 @@ class MainWindowTests(unittest.TestCase):
         self.assertEqual(photo.captured_at, captured_at)
         self.assertEqual(photo.latitude, 12.5)
         self.assertEqual(photo.longitude, -45.25)
+
+    def test_apply_and_remove_gps_batch_use_verified_metadata_results(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            photos = []
+            for name in ("first.jpg", "second.jpg"):
+                image_path = root / name
+                Image.new("RGB", (10, 10), color=(90, 130, 170)).save(image_path)
+                photos.append(PhotoRecord(path=image_path))
+
+            class _GpsMetadataStub:
+                def __init__(self) -> None:
+                    self.values: dict[Path, dict[str, str]] = {}
+                    self.write_count = 0
+                    for photo in photos:
+                        self.values[photo.path] = {
+                            field.key: "" for field in METADATA_FIELDS
+                        }
+
+                def load(self, selected_path: Path) -> MetadataDocument:
+                    return MetadataDocument(
+                        selected_path,
+                        dict(self.values[selected_path]),
+                    )
+
+                def write(
+                    self,
+                    selected_path: Path,
+                    _: MetadataDocument,
+                    changes: dict[str, str],
+                ) -> MetadataWriteResult:
+                    self.write_count += 1
+                    self.values[selected_path].update(changes)
+                    document = self.load(selected_path)
+                    return MetadataWriteResult(
+                        document,
+                        None,
+                        tuple(changes),
+                    )
+
+                def remove_gps(
+                    self,
+                    selected_path: Path,
+                    _: MetadataDocument,
+                ) -> MetadataWriteResult:
+                    changes = {
+                        key: ""
+                        for key in (
+                            "gps_latitude",
+                            "gps_longitude",
+                            "gps_altitude",
+                            "gps_direction",
+                            "gps_date_stamp",
+                            "gps_time_stamp",
+                        )
+                    }
+                    self.values[selected_path].update(changes)
+                    return MetadataWriteResult(
+                        self.load(selected_path),
+                        None,
+                        tuple(changes),
+                    )
+
+            service = _GpsMetadataStub()
+            self.window._metadata_service = service
+            self.window._gallery.add_photos(photos)
+            self.window._gallery.select_all()
+            self.window._apply_gps_coordinates(GPSCoordinates(37.7749, -122.4194))
+            self.assertTrue(QThreadPool.globalInstance().waitForDone(5000))
+            self.application.processEvents()
+
+            self.assertEqual(service.write_count, 2)
+            self.assertEqual(
+                [(photo.latitude, photo.longitude) for photo in photos],
+                [(37.7749, -122.4194), (37.7749, -122.4194)],
+            )
+
+            with patch(
+                "app.main_window.QMessageBox.question",
+                return_value=QMessageBox.StandardButton.Yes,
+            ):
+                self.window._remove_gps_coordinates()
+            self.assertTrue(QThreadPool.globalInstance().waitForDone(5000))
+            self.application.processEvents()
+
+            self.assertEqual(
+                [(photo.latitude, photo.longitude) for photo in photos],
+                [(None, None), (None, None)],
+            )
+            self.assertTrue(
+                all(
+                    not values["gps_latitude"] and not values["gps_longitude"]
+                    for values in service.values.values()
+                )
+            )
 
     def test_export_writes_session_metadata_csv(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

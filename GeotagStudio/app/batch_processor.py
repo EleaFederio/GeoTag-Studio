@@ -1,1 +1,180 @@
-"""Background batch processing operations will be implemented in this module."""
+"""Cancellable, per-file batch metadata operations with explicit outcomes."""
+
+from __future__ import annotations
+
+import logging
+import os
+import shutil
+import threading
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable, Mapping
+
+from PySide6.QtCore import QObject, QRunnable, Signal
+
+from app.services.metadata_service import (
+    METADATA_FIELDS,
+    MetadataDocument,
+    MetadataService,
+    MetadataWriteResult,
+)
+from app.date_time_editor import DateTimeCorrection
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True, slots=True)
+class BatchJob:
+    """One photo's batch operation and optional exported destination."""
+
+    source_path: Path
+    changes: Mapping[str, str] = field(default_factory=dict)
+    remove_gps: bool = False
+    copy_metadata_from: Path | None = None
+    output_path: Path | None = None
+    date_time_correction: DateTimeCorrection | None = None
+
+    @property
+    def target_path(self) -> Path:
+        return self.output_path or self.source_path
+
+
+@dataclass(frozen=True, slots=True)
+class BatchFileResult:
+    job: BatchJob
+    success: bool
+    message: str = ""
+    write_result: MetadataWriteResult | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class BatchSummary:
+    total_files: int
+    results: tuple[BatchFileResult, ...]
+    pending_jobs: tuple[BatchJob, ...]
+    cancelled: bool
+
+    @property
+    def completed_files(self) -> int:
+        return len(self.results)
+
+    @property
+    def successful_files(self) -> int:
+        return sum(result.success for result in self.results)
+
+    @property
+    def failed_results(self) -> tuple[BatchFileResult, ...]:
+        return tuple(result for result in self.results if not result.success)
+
+    @property
+    def failed_files(self) -> int:
+        return len(self.failed_results)
+
+
+class BatchProcessor:
+    """Run batch edits through MetadataService, one independently verified file at a time."""
+
+    def __init__(self, metadata_service: MetadataService) -> None:
+        self.metadata_service = metadata_service
+        self._owned_outputs: set[str] = set()
+
+    def process(
+        self,
+        jobs: list[BatchJob],
+        cancel_event: threading.Event | None = None,
+        progress_callback: Callable[[int, int, BatchFileResult], None] | None = None,
+    ) -> BatchSummary:
+        """Process jobs in order; cancellation is observed between files."""
+        cancel_event = cancel_event or threading.Event()
+        results: list[BatchFileResult] = []
+        for index, job in enumerate(jobs):
+            if cancel_event.is_set():
+                return BatchSummary(len(jobs), tuple(results), tuple(jobs[index:]), True)
+            try:
+                result = self._process_one(job)
+            except Exception as error:
+                logger.exception("Batch operation failed for %s", job.source_path)
+                result = BatchFileResult(job, False, str(error))
+            results.append(result)
+            if progress_callback is not None:
+                progress_callback(len(results), len(jobs), result)
+        return BatchSummary(len(jobs), tuple(results), (), cancel_event.is_set())
+
+    def _process_one(self, job: BatchJob) -> BatchFileResult:
+        source = job.source_path
+        target = job.target_path
+        if not source.is_file():
+            raise FileNotFoundError(f"Source photo does not exist: {source}")
+        if job.output_path is not None:
+            if source.resolve() == target.resolve():
+                raise ValueError("Output photo must be different from its source.")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target_key = str(target.resolve()).casefold()
+            if target.exists() and target_key not in self._owned_outputs:
+                raise FileExistsError(f"Output file already exists: {target}")
+            # Recopy on retry so a failed earlier attempt starts from the original.
+            temporary = target.with_name(f".{target.name}.geotag-part")
+            try:
+                shutil.copy2(source, temporary)
+                os.replace(temporary, target)
+                self._owned_outputs.add(target_key)
+            finally:
+                temporary.unlink(missing_ok=True)
+
+        if job.copy_metadata_from is not None:
+            source_metadata = self.metadata_service.load(job.copy_metadata_from)
+            changes = {
+                item.key: source_metadata.values.get(item.key, "")
+                for item in METADATA_FIELDS
+            }
+        else:
+            changes = dict(job.changes)
+
+        if not job.remove_gps and not changes and job.date_time_correction is None:
+            if job.output_path is None:
+                return BatchFileResult(job, True, "No metadata changes requested.")
+            return BatchFileResult(
+                job, True, f"Copied to {target}", None
+            )
+
+        original = self.metadata_service.load(target)
+        if job.date_time_correction is not None:
+            changes.update(job.date_time_correction.corrected_values(original))
+        if job.remove_gps:
+            write_result = self.metadata_service.remove_gps(target, original)
+        else:
+            write_result = self.metadata_service.write(target, original, changes)
+        changed = len(write_result.modified_fields)
+        destination_note = f"Exported to {target}" if job.output_path is not None else ""
+        message = f"Verified {changed} changed field(s)"
+        if destination_note:
+            message += f"; {destination_note}"
+        return BatchFileResult(job, True, message, write_result)
+
+
+class BatchWorkerSignals(QObject):
+    progress = Signal(int, int, object)
+    completed = Signal(object)
+
+
+class BatchWorker(QRunnable):
+    """Qt worker wrapper; cancellation never interrupts an in-progress file write."""
+
+    def __init__(self, processor: BatchProcessor, jobs: list[BatchJob]) -> None:
+        super().__init__()
+        self.processor = processor
+        self.jobs = list(jobs)
+        self.signals = BatchWorkerSignals()
+        self._cancel_event = threading.Event()
+
+    def cancel(self) -> None:
+        """Stop before the next file; the active file finishes or is rolled back."""
+        self._cancel_event.set()
+
+    def run(self) -> None:
+        summary = self.processor.process(
+            self.jobs,
+            self._cancel_event,
+            lambda done, total, result: self.signals.progress.emit(done, total, result),
+        )
+        self.signals.completed.emit(summary)

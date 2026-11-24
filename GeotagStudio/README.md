@@ -54,6 +54,20 @@ Keyboard shortcuts: `Ctrl+O` imports, `Ctrl+A` selects visible library photos,
 and `Ctrl+Shift+E` opens the metadata exporter. Photo cards also provide a
 right-click context menu.
 
+The GPS Map page shows markers for geotagged library photos. Click the map or
+enter decimal latitude/longitude, optionally set altitude in metres, then
+apply the location to the selected photos. GPS writes and removals are run in
+the background, create per-photo backups, and are verified by ExifTool.
+Copying a location reads it from another photo; the location is not written
+until you explicitly apply it. Place search and reverse address lookup are
+explicit Nominatim requests, serialized to no more than one request per second.
+
+Online maps use Leaflet and OpenStreetMap with visible attribution and request
+only tiles needed for the displayed map area. GeoTag Studio does not bulk
+download public OSM tiles. Offline mode can read an existing XYZ tile folder
+(`z\x\y.png`, `.jpg`, `.jpeg`, or `.webp`) or a raster MBTiles database. MBTiles
+are opened read-only; the application does not create or download tile sets.
+
 The metadata inspector loads camera, exposure, image, GPS, and date fields when
 a photo is selected. The editor shows original and proposed values, validates
 changes, writes only fields the user changed, and verifies the result with
@@ -63,6 +77,10 @@ backup. ExifTool updates metadata without recompressing JPEG image data and
 preserves unrelated metadata where the file format allows it. If a changed tag
 cannot be verified, the source file is restored from its backup.
 
-The separate Date & Time and Batch Processing tools remain session-only.
+The Date & Time page previews and confirms wall-clock corrections before saving
+DateTimeOriginal, CreateDate, and ModifyDate through ExifTool. It can also set
+an explicit EXIF UTC offset without converting the displayed clock to UTC; GPS
+date/time tags are preserved. Each changed photo is backed up and the saved
+values are verified. Batch Processing GPS adjustments remain session-only.
 Removing a photo only removes it from the current library; it does not delete
 the source image.
