@@ -56,6 +56,7 @@ QToolTip {
 #inspectorTitle,
 #inspectorFileName,
 #inspectorSectionHeading,
+#inspectorFieldLabel,
 #inspectorValue,
 #inspectorNote,
 #statusMessage,
@@ -503,6 +504,11 @@ QHeaderView::section {
     font-size: 10px;
 }
 
+#inspectorFieldLabel {
+    color: #8394aa;
+    font-size: 9px;
+}
+
 #inspectorNote {
     color: #7d8da2;
     font-size: 8px;
@@ -554,6 +560,25 @@ QHeaderView::section {
     border-radius: 6px;
     color: #acd0f5;
     padding: 9px;
+}
+
+#metadataValidationMessage {
+    color: #ff9a9a;
+    font-size: 10px;
+}
+
+#metadataEditorScroll {
+    background: transparent;
+    border: 0;
+}
+
+QPlainTextEdit {
+    background-color: #111c2a;
+    border: 1px solid #2a3a50;
+    border-radius: 5px;
+    color: #e2eaf5;
+    padding: 5px 7px;
+    selection-background-color: #326ba2;
 }
 
 #inspectorScroll,

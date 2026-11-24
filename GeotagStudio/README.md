@@ -3,7 +3,7 @@
 GeoTag Studio is a Windows desktop workspace for organizing local photos and
 reviewing their metadata. Its dark, keyboard-accessible PySide6 interface
 includes a thumbnail library, metadata inspector, GPS coordinate browser, and
-tools for session-only metadata adjustments and CSV export.
+tools for verified EXIF editing, session-only batch adjustments, and CSV export.
 
 ## Requirements
 
@@ -11,11 +11,11 @@ tools for session-only metadata adjustments and CSV export.
 - Python 3.12
 - The Python dependencies in `requirements.txt`
 
-Install ExifTool to read complete metadata and extract embedded Sony ARW
-previews. On Windows, put `exiftool.exe` in `tools/`, add it to `PATH`, or set
-`GEOTAG_STUDIO_EXIFTOOL` to its full path. Pillow is used for supported image
-previews and as a metadata fallback when ExifTool is unavailable; the import
-status reports that fallback.
+Install ExifTool to read and write complete metadata and extract embedded Sony
+ARW previews. On Windows, put `exiftool.exe` in `tools/`, add it to `PATH`, or
+set `GEOTAG_STUDIO_EXIFTOOL` to its full path. The metadata editor requires
+ExifTool; it reports a clear error if the executable is unavailable. Pillow is
+used for supported image previews and as a metadata fallback for library import.
 
 ## Set up
 
@@ -54,7 +54,15 @@ Keyboard shortcuts: `Ctrl+O` imports, `Ctrl+A` selects visible library photos,
 and `Ctrl+Shift+E` opens the metadata exporter. Photo cards also provide a
 right-click context menu.
 
-**Metadata edits are currently session-only.** GPS, date, and description
-changes are reflected in the current workspace and CSV exports; this scaffold
-does not write EXIF back to image files. Removing a photo only removes it from
-the current library. Original image files are not changed or deleted.
+The metadata inspector loads camera, exposure, image, GPS, and date fields when
+a photo is selected. The editor shows original and proposed values, validates
+changes, writes only fields the user changed, and verifies the result with
+ExifTool. A source-file backup is created before each write under
+`%LOCALAPPDATA%\GeoTag Studio\backups`; the editor can restore the newest
+backup. ExifTool updates metadata without recompressing JPEG image data and
+preserves unrelated metadata where the file format allows it. If a changed tag
+cannot be verified, the source file is restored from its backup.
+
+The separate Date & Time and Batch Processing tools remain session-only.
+Removing a photo only removes it from the current library; it does not delete
+the source image.

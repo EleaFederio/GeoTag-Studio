@@ -8,7 +8,7 @@ import os
 import shutil
 import subprocess
 from pathlib import Path
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 logger = logging.getLogger(__name__)
 
@@ -23,23 +23,42 @@ METADATA_TAGS = (
     "RawImageHeight",
     "Make",
     "Model",
+    "BodySerialNumber",
+    "SerialNumber",
+    "LensMake",
     "LensModel",
     "Lens",
     "FNumber",
     "ExposureTime",
+    "ExposureCompensation",
     "ISO",
     "FocalLength",
+    "Flash",
     "DateTimeOriginal",
     "CreateDate",
+    "ModifyDate",
+    "OffsetTimeOriginal",
+    "OffsetTimeDigitized",
+    "Artist",
+    "Software",
     "GPSLatitude",
     "GPSLatitudeRef",
     "GPSLongitude",
     "GPSLongitudeRef",
+    "GPSAltitude",
+    "GPSAltitudeRef",
+    "GPSImgDirection",
+    "GPSImgDirectionRef",
+    "GPSDateStamp",
+    "GPSTimeStamp",
     "ImageDescription",
     "Copyright",
+    "IPTC:Keywords",
+    "XMP-dc:Subject",
 )
 
 ProgressCallback = Callable[[int, int], None]
+TagValue = str | Sequence[str]
 
 
 class ExifToolError(RuntimeError):
@@ -51,7 +70,7 @@ class ExifToolUnavailableError(ExifToolError):
 
 
 class ExifToolService:
-    """Read metadata in bounded batches and extract embedded image previews."""
+    """Read, write, and extract photo metadata using bounded ExifTool calls."""
 
     def __init__(
         self,
@@ -151,6 +170,34 @@ class ExifToolService:
             if result.returncode == 0 and data.startswith(b"\xff\xd8"):
                 return data
         return None
+
+    def write_tags(self, path: Path, updates: Mapping[str, TagValue]) -> None:
+        """Write only the requested tags, replacing list-valued tags as a whole."""
+        if not updates:
+            return
+        arguments = [
+            self.executable,
+            "-overwrite_original",
+            "-P",
+            "-n",
+            "-charset",
+            "filename=UTF8",
+        ]
+        for tag, value in updates.items():
+            if isinstance(value, str):
+                arguments.append(f"-{tag}={value}")
+                continue
+            arguments.append(f"-{tag}=")
+            arguments.extend(f"-{tag}+={item}" for item in value)
+        arguments.append(str(path.resolve()))
+        result = self._run_text(arguments)
+        if result.returncode != 0:
+            message = result.stderr.strip() or "ExifTool could not write metadata."
+            raise ExifToolError(message)
+        if result.stderr.strip():
+            logger.warning(
+                "ExifTool reported while writing metadata: %s", result.stderr.strip()
+            )
 
     def _run_text(self, arguments: list[str]) -> subprocess.CompletedProcess[str]:
         try:

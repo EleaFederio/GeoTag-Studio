@@ -1,45 +1,50 @@
-"""Session-only editor for selected photo metadata."""
+"""Validated editor for metadata read from an image by ExifTool."""
 
 from __future__ import annotations
 
-from datetime import datetime
-
-from PySide6.QtCore import QDateTime
+from PySide6.QtCore import Signal
 from PySide6.QtWidgets import (
-    QCheckBox,
-    QComboBox,
-    QDateTimeEdit,
     QDialog,
     QDialogButtonBox,
-    QDoubleSpinBox,
-    QFormLayout,
+    QGridLayout,
     QLabel,
     QLineEdit,
+    QPlainTextEdit,
+    QPushButton,
+    QScrollArea,
     QVBoxLayout,
     QWidget,
 )
 
-from app.photo_manager import PhotoRecord
+from app.services.metadata_service import (
+    METADATA_FIELDS,
+    MetadataDocument,
+    MetadataService,
+    MetadataValidationError,
+)
 
 
 class MetadataEditorDialog(QDialog):
-    """Edit metadata fields in the current library session without writing files."""
+    """Edit one photo's fields while showing both original and proposed values."""
+
+    restore_requested = Signal()
 
     def __init__(
-        self, photos: list[PhotoRecord], parent: QWidget | None = None
+        self,
+        metadata: MetadataDocument,
+        metadata_service: MetadataService,
+        parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
-        if not photos:
-            raise ValueError("Select at least one photo before editing metadata.")
-        self._photos = photos
-        self.setWindowTitle(
-            "Edit photo metadata"
-            if len(photos) == 1
-            else f"Edit {len(photos)} selected photos"
-        )
-        self.setMinimumWidth(420)
-        self._text_fields: dict[str, QLineEdit] = {}
+        self.metadata_service = metadata_service
+        self.metadata = metadata
+        self._original_fields: dict[str, QLineEdit | QPlainTextEdit] = {}
+        self._modified_fields: dict[str, QLineEdit | QPlainTextEdit] = {}
+        self.setWindowTitle(f"Edit metadata · {metadata.path.name}")
+        self.setMinimumSize(820, 650)
+        self.resize(960, 760)
         self._build_ui()
+        self.set_metadata(metadata)
 
     def _build_ui(self) -> None:
         layout = QVBoxLayout(self)
@@ -47,109 +52,128 @@ class MetadataEditorDialog(QDialog):
         layout.setSpacing(12)
 
         notice = QLabel(
-            "Changes apply to this open session only. Image files are never modified."
+            "Only changed fields will be written. A backup is created before "
+            "each save, then ExifTool verifies the result. JPEG image data is "
+            "not recompressed."
         )
         notice.setObjectName("editorNotice")
         notice.setWordWrap(True)
         layout.addWidget(notice)
 
-        form = QFormLayout()
-        form.setContentsMargins(0, 4, 0, 4)
-        form.setVerticalSpacing(10)
-        form.setHorizontalSpacing(14)
+        scroll = QScrollArea()
+        scroll.setObjectName("metadataEditorScroll")
+        scroll.setWidgetResizable(True)
+        content = QWidget()
+        grid = QGridLayout(content)
+        grid.setContentsMargins(4, 4, 4, 8)
+        grid.setHorizontalSpacing(12)
+        grid.setVerticalSpacing(8)
+        grid.setColumnStretch(1, 1)
+        grid.setColumnStretch(2, 1)
+        grid.addWidget(QLabel("FIELD"), 0, 0)
+        grid.addWidget(QLabel("ORIGINAL VALUE"), 0, 1)
+        grid.addWidget(QLabel("MODIFIED VALUE"), 0, 2)
 
-        first = self._photos[0] if len(self._photos) == 1 else None
-        for key, label in (
-            ("camera", "Camera"),
-            ("lens", "Lens"),
-            ("aperture", "Aperture"),
-            ("shutter_speed", "Shutter speed"),
-            ("iso", "ISO"),
-            ("focal_length", "Focal length"),
-            ("description", "Description"),
-            ("copyright", "Copyright"),
-        ):
-            field = QLineEdit(getattr(first, key, "") if first is not None else "")
-            field.setPlaceholderText(
-                "Enter a value to apply" if len(self._photos) > 1 else ""
-            )
-            field.setClearButtonEnabled(True)
-            self._text_fields[key] = field
-            form.addRow(label, field)
+        row = 1
+        current_category = ""
+        for field in METADATA_FIELDS:
+            if field.category != current_category:
+                heading = QLabel(field.category.upper())
+                heading.setObjectName("inspectorSectionHeading")
+                grid.addWidget(heading, row, 0, 1, 3)
+                row += 1
+                current_category = field.category
 
-        self._date_checkbox = QCheckBox("Update capture date and time")
-        date_value = (
-            first.captured_at
-            if first is not None and first.captured_at is not None
-            else datetime.now()
-        )
-        self._date_edit = QDateTimeEdit(QDateTime(date_value))
-        self._date_edit.setDisplayFormat("yyyy-MM-dd HH:mm:ss")
-        self._date_edit.setCalendarPopup(True)
-        self._date_edit.setEnabled(False)
-        self._date_checkbox.toggled.connect(self._date_edit.setEnabled)
-        date_row = QVBoxLayout()
-        date_row.addWidget(self._date_checkbox)
-        date_row.addWidget(self._date_edit)
-        form.addRow("Date & time", date_row)
+            label = QLabel(field.label)
+            label.setObjectName("inspectorFieldLabel")
+            original_widget = self._new_field_widget(field.multiline, read_only=True)
+            modified_widget = self._new_field_widget(field.multiline, read_only=False)
+            self._original_fields[field.key] = original_widget
+            self._modified_fields[field.key] = modified_widget
+            grid.addWidget(label, row, 0)
+            grid.addWidget(original_widget, row, 1)
+            grid.addWidget(modified_widget, row, 2)
+            row += 1
 
-        self._gps_action = QComboBox()
-        self._gps_action.addItem("Keep existing GPS", "keep")
-        self._gps_action.addItem("Set coordinates", "set")
-        self._gps_action.addItem("Remove GPS coordinates", "remove")
+        scroll.setWidget(content)
+        layout.addWidget(scroll, 1)
 
-        self._latitude = QDoubleSpinBox()
-        self._latitude.setRange(-90.0, 90.0)
-        self._latitude.setDecimals(6)
-        self._latitude.setSuffix("°")
-        self._longitude = QDoubleSpinBox()
-        self._longitude.setRange(-180.0, 180.0)
-        self._longitude.setDecimals(6)
-        self._longitude.setSuffix("°")
-        if first is not None and first.latitude is not None:
-            self._latitude.setValue(first.latitude)
-        if first is not None and first.longitude is not None:
-            self._longitude.setValue(first.longitude)
-        self._latitude.setEnabled(False)
-        self._longitude.setEnabled(False)
-        self._gps_action.currentIndexChanged.connect(self._update_gps_enabled)
+        self._validation_message = QLabel()
+        self._validation_message.setObjectName("metadataValidationMessage")
+        self._validation_message.setWordWrap(True)
+        layout.addWidget(self._validation_message)
 
-        coordinates = QVBoxLayout()
-        coordinates.addWidget(self._gps_action)
-        coordinates.addWidget(self._latitude)
-        coordinates.addWidget(self._longitude)
-        form.addRow("GPS coordinates", coordinates)
-        self._update_gps_enabled(self._gps_action.currentIndex())
-
-        layout.addLayout(form)
-
+        actions = QGridLayout()
+        self._restore_button = QPushButton("Restore newest backup")
+        self._restore_button.setObjectName("secondaryButton")
+        self._restore_button.clicked.connect(self.restore_requested.emit)
+        actions.addWidget(self._restore_button, 0, 0)
+        actions.setColumnStretch(1, 1)
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Save
             | QDialogButtonBox.StandardButton.Cancel
         )
-        buttons.button(QDialogButtonBox.StandardButton.Save).setText("Apply changes")
-        buttons.accepted.connect(self.accept)
+        save_button = buttons.button(QDialogButtonBox.StandardButton.Save)
+        if save_button is None:
+            raise RuntimeError("The metadata editor save button could not be created.")
+        self._save_button = save_button
+        self._save_button.setText("Save metadata")
+        self._save_button.clicked.connect(self._validate_and_accept)
         buttons.rejected.connect(self.reject)
-        layout.addWidget(buttons)
+        actions.addWidget(buttons, 0, 2)
+        layout.addLayout(actions)
 
-    def _update_gps_enabled(self, index: int) -> None:
-        enabled = self._gps_action.itemData(index) == "set"
-        self._latitude.setEnabled(enabled)
-        self._longitude.setEnabled(enabled)
+    @staticmethod
+    def _new_field_widget(multiline: bool, read_only: bool) -> QLineEdit | QPlainTextEdit:
+        if multiline:
+            field = QPlainTextEdit()
+            field.setMaximumHeight(66)
+            field.setReadOnly(read_only)
+            return field
+        field = QLineEdit()
+        field.setReadOnly(read_only)
+        if read_only:
+            field.setPlaceholderText("(not set)")
+        return field
 
-    def apply_to(self, photo: PhotoRecord) -> None:
-        """Apply non-empty values and explicitly enabled date/GPS changes."""
-        for key, field in self._text_fields.items():
-            value = field.text().strip()
-            if value:
-                setattr(photo, key, value)
-        if self._date_checkbox.isChecked():
-            photo.captured_at = self._date_edit.dateTime().toPython()
-        gps_action = self._gps_action.currentData()
-        if gps_action == "set":
-            photo.latitude = self._latitude.value()
-            photo.longitude = self._longitude.value()
-        elif gps_action == "remove":
-            photo.latitude = None
-            photo.longitude = None
+    def changes(self) -> dict[str, str]:
+        """Return the proposed value for every supported editor field."""
+        values: dict[str, str] = {}
+        for key, field in self._modified_fields.items():
+            if isinstance(field, QPlainTextEdit):
+                values[key] = field.toPlainText()
+            else:
+                values[key] = field.text()
+        return values
 
+    def set_metadata(self, metadata: MetadataDocument) -> None:
+        """Refresh original and modified columns after loading or restoring."""
+        self.metadata = metadata
+        self.setWindowTitle(f"Edit metadata · {metadata.path.name}")
+        for key, original_widget in self._original_fields.items():
+            value = metadata.values.get(key, "")
+            self._set_field_text(original_widget, value)
+            self._set_field_text(self._modified_fields[key], value)
+        backups = self.metadata_service.list_backups(metadata.path)
+        self._restore_button.setEnabled(bool(backups))
+        self._restore_button.setText(
+            f"Restore newest backup ({len(backups)})"
+            if backups
+            else "No backups available"
+        )
+        self._validation_message.clear()
+
+    @staticmethod
+    def _set_field_text(field: QLineEdit | QPlainTextEdit, value: str) -> None:
+        if isinstance(field, QPlainTextEdit):
+            field.setPlainText(value)
+        else:
+            field.setText(value)
+
+    def _validate_and_accept(self) -> None:
+        try:
+            self.metadata_service.prepare_changes(self.metadata, self.changes())
+        except MetadataValidationError as error:
+            self._validation_message.setText(str(error))
+            return
+        self.accept()

@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import logging
 import webbrowser
+from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
@@ -25,6 +26,7 @@ from PySide6.QtWidgets import (
     QDateTimeEdit,
     QDoubleSpinBox,
     QButtonGroup,
+    QDialog,
     QFileDialog,
     QFormLayout,
     QFrame,
@@ -52,6 +54,12 @@ from app.photo_manager import SUPPORTED_EXTENSIONS, PhotoManager, PhotoRecord
 from app.ui.metadata_editor_dialog import MetadataEditorDialog
 from app.ui.metadata_inspector import MetadataInspector
 from app.ui.photo_gallery import PhotoGallery
+from app.services.metadata_service import (
+    MetadataDocument,
+    MetadataError,
+    MetadataService,
+    MetadataWriteResult,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -107,6 +115,46 @@ class _PhotoImportWorker(QRunnable):
         for error in errors:
             self.signals.failed.emit(error)
         self.signals.completed.emit(photos)
+
+
+class _MetadataTaskSignals(QObject):
+    """Deliver a metadata operation result from a worker to the UI thread."""
+
+    completed = Signal(object)
+    failed = Signal(str)
+
+
+class _MetadataTask(QRunnable):
+    """Run one metadata read, write, or restore without blocking the interface."""
+
+    def __init__(
+        self,
+        path: Path,
+        kind: str,
+        operation: Callable[[], object],
+    ) -> None:
+        super().__init__()
+        self.path = path
+        self.kind = kind
+        self.operation = operation
+        self.signals = _MetadataTaskSignals()
+
+    def run(self) -> None:
+        try:
+            self.signals.completed.emit(self.operation())
+        except MetadataError as error:
+            logger.warning(
+                "Metadata %s operation failed for %s: %s",
+                self.kind,
+                self.path,
+                error,
+            )
+            self.signals.failed.emit(str(error))
+        except Exception as error:
+            logger.exception(
+                "Metadata %s operation failed for %s", self.kind, self.path
+            )
+            self.signals.failed.emit(str(error))
 
 
 class MainWindow(QMainWindow):
@@ -189,6 +237,12 @@ class MainWindow(QMainWindow):
         self._navigation_buttons: dict[str, QPushButton] = {}
         self._page_indexes: dict[str, int] = {}
         self._workers: list[_PhotoImportWorker] = []
+        self._metadata_service = MetadataService()
+        self._metadata_cache: dict[str, MetadataDocument] = {}
+        self._metadata_workers: list[_MetadataTask] = []
+        self._metadata_busy_paths: set[str] = set()
+        self._active_metadata_dialog: MetadataEditorDialog | None = None
+        self._inspected_path_key: str | None = None
 
         self._load_stylesheet()
         self._build_layout()
@@ -352,7 +406,7 @@ class MainWindow(QMainWindow):
     def _build_status_bar(self, root_layout: QVBoxLayout) -> None:
         status_bar = QStatusBar()
         status_bar.setObjectName("appStatusBar")
-        self._status_label = QLabel("Ready · originals are never changed")
+        self._status_label = QLabel("Ready · metadata edits are backed up and verified")
         self._status_label.setObjectName("statusMessage")
         status_bar.addWidget(self._status_label, 1)
         self._selection_status = QLabel("0 selected")
@@ -387,8 +441,8 @@ class MainWindow(QMainWindow):
         headline.setObjectName("welcomeTitle")
         headline.setWordWrap(True)
         description = QLabel(
-            "Build a searchable library, review photo details and prepare GPS edits "
-            "without changing your original files."
+            "Build a searchable library, review photo details and make explicit "
+            "metadata edits with automatic backups."
         )
         description.setObjectName("welcomeDescription")
         description.setWordWrap(True)
@@ -491,8 +545,9 @@ class MainWindow(QMainWindow):
     def _create_metadata_page(self) -> QWidget:
         return self._action_page(
             "The inspector follows your selection",
-            "Select a photo in the library, then view camera, lens, exposure, capture "
-            "date, GPS, description and copyright in the inspector.",
+            "Select a photo in the library to load its camera, lens, exposure, image, "
+            "GPS and date metadata. Edit supported fields with automatic backup "
+            "and write verification.",
             "Edit selected metadata",
             self._edit_metadata,
         )
@@ -843,6 +898,19 @@ class MainWindow(QMainWindow):
         self._selection_status.setText(f"{count} selected")
         self._apply_date_button.setEnabled(count > 0)
         self._batch_gps_button.setEnabled(count > 0)
+        if len(photos) == 1:
+            photo = photos[0]
+            key = self._metadata_key(photo.path)
+            if key != self._inspected_path_key:
+                self._inspected_path_key = key
+                self._metadata_cache.pop(key, None)
+                self._start_metadata_task(
+                    photo.path,
+                    "load",
+                    lambda path=photo.path: self._metadata_service.load(path),
+                )
+        else:
+            self._inspected_path_key = None
         if count:
             self._date_selection_hint.setText(
                 f"The new date and time will apply to {count} selected "
@@ -871,6 +939,8 @@ class MainWindow(QMainWindow):
             if answer != QMessageBox.StandardButton.Yes:
                 return
         self._gallery.remove_photos(photos)
+        for photo in photos:
+            self._metadata_cache.pop(self._metadata_key(photo.path), None)
         self._status_label.setText(
             f"Removed {len(photos)} photo(s) from the library · files were not deleted"
         )
@@ -878,19 +948,233 @@ class MainWindow(QMainWindow):
 
     def _edit_metadata(self) -> None:
         photos = self._gallery.selected_photos
-        if not photos:
-            self._show_information("Select one or more photos before editing metadata.")
+        if len(photos) != 1:
+            self._show_information("Select one photo before editing its metadata.")
             return
-        dialog = MetadataEditorDialog(photos, self)
-        if dialog.exec():
-            for photo in photos:
-                dialog.apply_to(photo)
-            self._gallery.refresh_cards()
-            self._inspector.set_photos(photos)
-            self._update_library_views()
-            self._status_label.setText(
-                f"Updated metadata for {len(photos)} photo(s) in this session only"
+        photo = photos[0]
+        if self._metadata_key(photo.path) in self._metadata_busy_paths:
+            self._show_information("A metadata operation is already running for this photo.")
+            return
+        metadata = self._metadata_cache.get(self._metadata_key(photo.path))
+        if metadata is None:
+            self._show_information(
+                "Photo metadata is still loading, or ExifTool could not read it. "
+                "Check the inspector message and try again."
             )
+            return
+
+        dialog = MetadataEditorDialog(metadata, self._metadata_service, self)
+        self._active_metadata_dialog = dialog
+        dialog.restore_requested.connect(
+            lambda selected=photo, editor=dialog: self._restore_metadata_backup(
+                selected, editor
+            )
+        )
+        try:
+            if dialog.exec() != QDialog.DialogCode.Accepted:
+                return
+            changes = dialog.changes()
+            try:
+                prepared = self._metadata_service.prepare_changes(metadata, changes)
+            except MetadataError as error:
+                QMessageBox.critical(self, "Invalid metadata", str(error))
+                return
+            if not prepared.tag_updates:
+                self._status_label.setText("No metadata values were changed.")
+                return
+            self._status_label.setText("Backing up and verifying metadata changes…")
+            self._start_metadata_task(
+                photo.path,
+                "write",
+                lambda selected=photo.path, original=metadata, edits=changes: (
+                    self._metadata_service.write(selected, original, edits)
+                ),
+            )
+        finally:
+            self._active_metadata_dialog = None
+
+    def _restore_metadata_backup(
+        self, photo: PhotoRecord, dialog: MetadataEditorDialog
+    ) -> None:
+        if self._metadata_key(photo.path) in self._metadata_busy_paths:
+            self._show_information("A metadata operation is already running for this photo.")
+            return
+        backups = self._metadata_service.list_backups(photo.path)
+        if not backups:
+            self._show_information("No backup is available for this photo.")
+            return
+        answer = QMessageBox.question(
+            dialog,
+            "Restore metadata backup?",
+            "Restore the newest backup for this photo? Current file contents "
+            "will be replaced by that backup.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Cancel,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        dialog.setEnabled(False)
+        self._status_label.setText("Restoring and verifying the newest backup…")
+        self._start_metadata_task(
+            photo.path,
+            "restore",
+            lambda selected=photo.path: self._metadata_service.restore_latest(selected),
+        )
+
+    def _start_metadata_task(
+        self, path: Path, kind: str, operation: Callable[[], object]
+    ) -> None:
+        worker = _MetadataTask(path, kind, operation)
+        if kind in {"write", "restore"}:
+            self._metadata_busy_paths.add(self._metadata_key(path))
+        self._metadata_workers.append(worker)
+        worker.signals.completed.connect(
+            lambda result, task=worker: self._metadata_task_completed(task, result)
+        )
+        worker.signals.failed.connect(
+            lambda message, task=worker: self._metadata_task_failed(task, message)
+        )
+        QThreadPool.globalInstance().start(worker)
+
+    def _metadata_task_completed(self, worker: _MetadataTask, result: object) -> None:
+        if worker in self._metadata_workers:
+            self._metadata_workers.remove(worker)
+        self._metadata_busy_paths.discard(self._metadata_key(worker.path))
+        photo = self._photo_for_path(worker.path)
+        if worker.kind == "load" and isinstance(result, MetadataDocument):
+            self._accept_metadata(photo, result)
+            return
+        if worker.kind == "write" and isinstance(result, MetadataWriteResult):
+            self._accept_metadata(
+                photo,
+                result.document,
+                set(result.modified_fields),
+            )
+            backup = (
+                f" · backup: {result.backup_path}"
+                if result.backup_path is not None
+                else ""
+            )
+            self._status_label.setText(
+                f"Saved and verified {len(result.modified_fields)} metadata "
+                f"field(s){backup}"
+            )
+            return
+        if worker.kind == "restore" and isinstance(result, MetadataDocument):
+            previous = self._metadata_cache.get(self._metadata_key(result.path))
+            changed_fields = (
+                {
+                    key
+                    for key, value in result.values.items()
+                    if previous is not None and previous.values.get(key, "") != value
+                }
+                if previous is not None
+                else set(result.values)
+            )
+            self._accept_metadata(photo, result, changed_fields)
+            if (
+                self._active_metadata_dialog is not None
+                and self._active_metadata_dialog.metadata.path == result.path
+            ):
+                self._active_metadata_dialog.setEnabled(True)
+                self._active_metadata_dialog.set_metadata(result)
+            self._status_label.setText(
+                f"Restored metadata from the newest backup for {result.path.name}"
+            )
+            return
+        self._metadata_task_failed(worker, "The metadata operation returned an invalid result.")
+
+    def _metadata_task_failed(self, worker: _MetadataTask, message: str) -> None:
+        if worker in self._metadata_workers:
+            self._metadata_workers.remove(worker)
+        self._metadata_busy_paths.discard(self._metadata_key(worker.path))
+        if worker.kind == "load":
+            selected = self._gallery.selected_photos
+            if len(selected) == 1 and self._metadata_key(selected[0].path) == self._metadata_key(worker.path):
+                self._inspector.set_metadata_error(
+                    f"Could not load metadata: {message}"
+                )
+                self._status_label.setText(f"Metadata read failed: {message}")
+            return
+        if self._active_metadata_dialog is not None:
+            self._active_metadata_dialog.setEnabled(True)
+        self._status_label.setText(f"Metadata {worker.kind} failed: {message}")
+        QMessageBox.critical(
+            self,
+            "Metadata operation failed",
+            f"Could not {worker.kind} metadata for {worker.path.name}.\n\n{message}",
+        )
+
+    def _accept_metadata(
+        self,
+        photo: PhotoRecord | None,
+        metadata: MetadataDocument,
+        sync_fields: set[str] | None = None,
+    ) -> None:
+        self._metadata_cache[self._metadata_key(metadata.path)] = metadata
+        if photo is not None and sync_fields is not None:
+            self._sync_photo_summary(photo, metadata, sync_fields)
+            self._gallery.refresh_cards()
+            self._update_library_views()
+        selected = self._gallery.selected_photos
+        if len(selected) == 1 and self._metadata_key(selected[0].path) == self._metadata_key(metadata.path):
+            self._inspector.set_metadata(metadata)
+
+    def _photo_for_path(self, path: Path) -> PhotoRecord | None:
+        key = self._metadata_key(path)
+        return next(
+            (
+                photo
+                for photo in self._gallery.photos
+                if self._metadata_key(photo.path) == key
+            ),
+            None,
+        )
+
+    @staticmethod
+    def _metadata_key(path: Path) -> str:
+        return str(path.resolve()).casefold()
+
+    @staticmethod
+    def _sync_photo_summary(
+        photo: PhotoRecord,
+        metadata: MetadataDocument,
+        fields: set[str],
+    ) -> None:
+        values = metadata.values
+        if fields & {"camera_make", "camera_model"}:
+            if "camera_make" in fields:
+                photo.camera_make = values["camera_make"]
+            if "camera_model" in fields:
+                photo.camera_model = values["camera_model"]
+            photo.camera = " ".join(
+                value for value in (photo.camera_make, photo.camera_model) if value
+            ) or "Unknown camera"
+        if fields & {"lens_make", "lens_model"}:
+            photo.lens = values["lens_model"] or values["lens_make"] or "Unknown lens"
+        for key, attribute in (
+            ("iso", "iso"),
+            ("aperture", "aperture"),
+            ("shutter_speed", "shutter_speed"),
+            ("focal_length", "focal_length"),
+            ("image_description", "description"),
+            ("copyright", "copyright"),
+        ):
+            if key in fields:
+                setattr(photo, attribute, values[key])
+        if "gps_latitude" in fields:
+            photo.latitude = float(values["gps_latitude"]) if values["gps_latitude"] else None
+        if "gps_longitude" in fields:
+            photo.longitude = float(values["gps_longitude"]) if values["gps_longitude"] else None
+        if fields & {"datetime_original", "create_date"}:
+            capture_date = values["datetime_original"] or values["create_date"]
+            photo.captured_at = None
+            for date_format in ("%Y-%m-%d %H:%M:%S", "%Y:%m:%d %H:%M:%S"):
+                try:
+                    photo.captured_at = datetime.strptime(capture_date, date_format)
+                    break
+                except ValueError:
+                    continue
 
     def _apply_capture_date(self) -> None:
         photos = self._gallery.selected_photos
@@ -901,7 +1185,6 @@ class MainWindow(QMainWindow):
         for photo in photos:
             photo.captured_at = timestamp
         self._gallery.refresh_cards()
-        self._inspector.set_photos(photos)
         self._status_label.setText(
             f"Updated capture date for {len(photos)} photo(s) in this session only"
         )
@@ -917,7 +1200,6 @@ class MainWindow(QMainWindow):
             photo.latitude = latitude
             photo.longitude = longitude
         self._gallery.refresh_cards()
-        self._inspector.set_photos(photos)
         self._update_library_views()
         self._status_label.setText(
             f"Updated GPS for {len(photos)} photo(s) in this session only"

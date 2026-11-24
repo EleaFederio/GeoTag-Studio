@@ -28,7 +28,8 @@ class ExifToolServiceTests(unittest.TestCase):
             path.touch()
             arguments_seen: list[str] = []
 
-            def runner(arguments, **_kwargs):
+            def runner(arguments, **kwargs):
+                _ = kwargs
                 arguments_seen.extend(arguments)
                 return subprocess.CompletedProcess(
                     arguments,
@@ -66,7 +67,8 @@ class ExifToolServiceTests(unittest.TestCase):
         paths = [Path(f"C:\\photos\\image-{index}.jpg") for index in range(101)]
         calls: list[list[str]] = []
 
-        def runner(arguments, **_kwargs):
+        def runner(arguments, **kwargs):
+            _ = kwargs
             calls.append(arguments)
             return subprocess.CompletedProcess(arguments, 0, stdout="[]", stderr="")
 
@@ -80,6 +82,35 @@ class ExifToolServiceTests(unittest.TestCase):
         self.assertEqual(len(calls), 2)
         self.assertEqual(progress, [(100, 101), (101, 101)])
 
+    def test_writes_only_requested_tags_without_exiftool_sidecar_backup(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "photo.jpg"
+            path.touch()
+            arguments_seen: list[str] = []
+
+            def runner(arguments, **kwargs):
+                _ = kwargs
+                arguments_seen.extend(arguments)
+                return subprocess.CompletedProcess(arguments, 0, stdout="", stderr="")
+
+            service = ExifToolService(executable="exiftool.exe", runner=runner)
+
+            service.write_tags(
+                path,
+                {
+                    "EXIF:ImageDescription": "coast=west",
+                    "IPTC:Keywords": ["sea", "cliffs"],
+                },
+            )
+
+            self.assertIn("-overwrite_original", arguments_seen)
+            self.assertIn("-P", arguments_seen)
+            self.assertIn("-EXIF:ImageDescription=coast=west", arguments_seen)
+            self.assertIn("-IPTC:Keywords=", arguments_seen)
+            self.assertIn("-IPTC:Keywords+=sea", arguments_seen)
+            self.assertIn("-IPTC:Keywords+=cliffs", arguments_seen)
+            self.assertEqual(arguments_seen[-1], str(path.resolve()))
+
     def test_reports_missing_exiftool(self) -> None:
         service = ExifToolService()
         with (
@@ -91,7 +122,8 @@ class ExifToolServiceTests(unittest.TestCase):
             service.read_metadata([Path("missing.jpg")])
 
     def test_rejects_non_json_exiftool_output(self) -> None:
-        def runner(arguments, **_kwargs):
+        def runner(arguments, **kwargs):
+            _ = kwargs
             return subprocess.CompletedProcess(arguments, 0, stdout="not json", stderr="")
 
         service = ExifToolService(executable="exiftool.exe", runner=runner)
@@ -104,7 +136,8 @@ class ExifToolServiceTests(unittest.TestCase):
         expected_preview = output.getvalue()
         commands: list[str] = []
 
-        def runner(arguments, **_kwargs):
+        def runner(arguments, **kwargs):
+            _ = kwargs
             commands.extend(arguments)
             return subprocess.CompletedProcess(
                 arguments, 0, stdout=expected_preview, stderr=b""

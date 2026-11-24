@@ -24,10 +24,11 @@ from PySide6.QtCore import (
     Qt,
 )
 from PySide6.QtGui import QDragEnterEvent, QDropEvent
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QDialog
 
 from app.main_window import MainWindow
 from app.photo_manager import PhotoRecord
+from app.services.metadata_service import METADATA_FIELDS, MetadataDocument, MetadataService
 from app.ui.metadata_editor_dialog import MetadataEditorDialog
 from app.ui.photo_gallery import PhotoGallery
 
@@ -54,6 +55,8 @@ class MainWindowTests(unittest.TestCase):
         self.window = MainWindow()
 
     def tearDown(self) -> None:
+        QThreadPool.globalInstance().waitForDone(5000)
+        self.application.processEvents()
         self.window.close()
 
     def test_dashboard_is_selected_on_startup(self) -> None:
@@ -211,24 +214,80 @@ class MainWindowTests(unittest.TestCase):
             self.assertEqual(photo.display_capture_date, "2025-03-04 05:06")
             self.assertEqual(image_path.read_bytes(), original_bytes)
 
-    def test_metadata_editor_applies_explicit_session_only_changes(self) -> None:
-        photo = PhotoRecord(path=Path("metadata-edit.jpg"))
-        dialog = MetadataEditorDialog([photo], self.window)
-        dialog._text_fields["description"].setText("Coastal trail")
-        dialog._gps_action.setCurrentIndex(1)
-        dialog._latitude.setValue(48.5)
-        dialog._longitude.setValue(-123.25)
-        dialog._date_checkbox.setChecked(True)
-        dialog._date_edit.setDateTime(
-            QDateTime.fromString("2024-07-08 09:10:11", "yyyy-MM-dd HH:mm:ss")
+    def test_metadata_editor_shows_original_values_and_validates_edits(self) -> None:
+        values = {field.key: "" for field in METADATA_FIELDS}
+        values["camera_make"] = "Example Camera"
+        document = MetadataDocument(Path("metadata-edit.jpg"), values)
+        service = MetadataService(backup_directory=Path(tempfile.gettempdir()) / "metadata-test-backups")
+        dialog = MetadataEditorDialog(document, service, self.window)
+        dialog._modified_fields["image_description"].setText("Coastal trail")
+        dialog._modified_fields["gps_latitude"].setText("48.5")
+        dialog._modified_fields["gps_longitude"].setText("-123.25")
+
+        self.assertEqual(dialog._original_fields["camera_make"].text(), "Example Camera")
+        self.assertEqual(
+            service.prepare_changes(document, dialog.changes()).tag_updates[
+                "EXIF:ImageDescription"
+            ],
+            "Coastal trail",
         )
 
-        dialog.apply_to(photo)
+        dialog._modified_fields["gps_latitude"].setText("91")
+        dialog._validate_and_accept()
+        self.assertNotEqual(dialog.result(), QDialog.DialogCode.Accepted)
+        self.assertIn("Latitude", dialog._validation_message.text())
 
-        self.assertEqual(photo.description, "Coastal trail")
-        self.assertEqual(photo.gps_status, "48.50000, -123.25000")
-        self.assertEqual(photo.display_capture_date, "2024-07-08 09:10")
+        dialog._modified_fields["gps_latitude"].setText("48.5")
+        dialog._validate_and_accept()
+        self.assertEqual(dialog.result(), QDialog.DialogCode.Accepted)
         dialog.close()
+
+    def test_selecting_a_photo_loads_its_metadata_asynchronously(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "select.jpg"
+            Image.new("RGB", (16, 12), color=(60, 110, 150)).save(path)
+            photo = PhotoRecord(path=path)
+
+            class _MetadataStub:
+                def load(self, selected_path):
+                    return MetadataDocument(
+                        selected_path,
+                        {"camera_make": "Sony", "camera_model": "ILCE-7M4"},
+                    )
+
+            self.window._metadata_service = _MetadataStub()
+            self.window._gallery.add_photos([photo])
+            self.window._gallery._items[
+                str(path.resolve()).casefold()
+            ].setSelected(True)
+            self.assertTrue(QThreadPool.globalInstance().waitForDone(5000))
+            self.application.processEvents()
+
+            self.assertEqual(
+                self.window._inspector._values["camera_make"].text(), "Sony"
+            )
+            self.assertEqual(
+                self.window._inspector._values["camera_model"].text(), "ILCE-7M4"
+            )
+
+    def test_metadata_write_keeps_unedited_session_fields(self) -> None:
+        captured_at = datetime(2025, 3, 4, 5, 6, 7)
+        photo = PhotoRecord(
+            path=Path("session-overlay.jpg"),
+            captured_at=captured_at,
+            latitude=12.5,
+            longitude=-45.25,
+        )
+        values = {field.key: "" for field in METADATA_FIELDS}
+        values["image_description"] = "Updated description"
+        document = MetadataDocument(photo.path, values)
+
+        MainWindow._sync_photo_summary(photo, document, {"image_description"})
+
+        self.assertEqual(photo.description, "Updated description")
+        self.assertEqual(photo.captured_at, captured_at)
+        self.assertEqual(photo.latitude, 12.5)
+        self.assertEqual(photo.longitude, -45.25)
 
     def test_export_writes_session_metadata_csv(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
