@@ -1,0 +1,196 @@
+QMainWindow,
+QWidget {
+    background-color: #f5f7fa;
+    color: #202b3c;
+    font-family: "Segoe UI";
+    font-size: 13px;
+}
+
+#sidebar {
+    background-color: #172235;
+}
+
+#brandMark {
+    background-color: #67d4bc;
+    border-radius: 11px;
+    color: #122335;
+    font-size: 19px;
+    font-weight: 700;
+    min-height: 38px;
+    max-height: 38px;
+    min-width: 38px;
+    max-width: 38px;
+}
+
+#brandName {
+    background: transparent;
+    color: #f6f8fb;
+    font-size: 15px;
+    font-weight: 650;
+}
+
+#brandTagline {
+    background: transparent;
+    color: #8593a8;
+    font-size: 9px;
+    font-weight: 650;
+    letter-spacing: 1.4px;
+}
+
+#sidebarSectionLabel,
+#sidebarFooter {
+    background: transparent;
+    color: #8190a5;
+    font-size: 10px;
+    font-weight: 650;
+    letter-spacing: 1.2px;
+}
+
+#sidebarFooter {
+    color: #a4afbf;
+    font-size: 9px;
+    line-height: 1.6;
+}
+
+#sidebarDivider {
+    background-color: #2a374a;
+    border: 0;
+    max-height: 1px;
+    min-height: 1px;
+}
+
+#navigationButton {
+    background-color: transparent;
+    border: 0;
+    border-radius: 8px;
+    color: #aab5c5;
+    font-size: 13px;
+    font-weight: 500;
+    min-height: 42px;
+    padding-left: 13px;
+    text-align: left;
+}
+
+#navigationButton:hover {
+    background-color: #223149;
+    color: #f7fafc;
+}
+
+#navigationButton:checked {
+    background-color: #263b51;
+    color: #79e0c7;
+    font-weight: 650;
+}
+
+#pageTitle {
+    background: transparent;
+    color: #1d2b3c;
+    font-size: 26px;
+    font-weight: 650;
+}
+
+#pageDescription {
+    background: transparent;
+    color: #738095;
+    font-size: 13px;
+}
+
+#statusBadge {
+    background-color: #e6f4f0;
+    border: 1px solid #d5ebe5;
+    border-radius: 10px;
+    color: #397c6d;
+    font-size: 9px;
+    font-weight: 700;
+    letter-spacing: 0.8px;
+    min-height: 28px;
+}
+
+#welcomeCard {
+    background-color: #e7f2ef;
+    border: 1px solid #dcebe7;
+    border-radius: 15px;
+}
+
+#eyebrow {
+    background: transparent;
+    color: #408875;
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 1.2px;
+}
+
+#welcomeTitle {
+    background: transparent;
+    color: #1f3441;
+    font-size: 31px;
+    font-weight: 650;
+}
+
+#welcomeDescription,
+#emptyStateDescription {
+    background: transparent;
+    color: #667888;
+    font-size: 14px;
+}
+
+#primaryButton {
+    background-color: #216d5d;
+    border: 0;
+    border-radius: 7px;
+    color: #ffffff;
+    font-size: 12px;
+    font-weight: 650;
+    min-height: 39px;
+    padding: 0 16px;
+}
+
+#primaryButton:hover {
+    background-color: #195b4d;
+}
+
+#primaryButton:pressed {
+    background-color: #134a3f;
+}
+
+#sectionHeading {
+    background: transparent;
+    color: #718096;
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 1.1px;
+}
+
+#featureCard,
+#emptyStateCard {
+    background-color: #ffffff;
+    border: 1px solid #e6eaf0;
+    border-radius: 12px;
+}
+
+#cardNumber {
+    background: transparent;
+    color: #55a995;
+    font-size: 11px;
+    font-weight: 700;
+}
+
+#cardTitle {
+    background: transparent;
+    color: #28374a;
+    font-size: 15px;
+    font-weight: 650;
+}
+
+#cardDescription {
+    background: transparent;
+    color: #7a8798;
+    font-size: 12px;
+}
+
+#emptyStateTitle {
+    background: transparent;
+    color: #26374b;
+    font-size: 27px;
+    font-weight: 650;
+}
