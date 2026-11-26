@@ -178,6 +178,50 @@ class PhotoRecordTests(unittest.TestCase):
             self.assertEqual(result.photos[0].display_dimensions, "6000 × 4000")
             self.assertIsNotNone(result.photos[0].thumbnail_data)
 
+    def test_dng_extension_uses_raw_preview_and_metadata_path(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "drone-shot.dng"
+            path.write_bytes(b"generated DNG dispatch sample")
+            preview_buffer = io.BytesIO()
+            Image.new("RGB", (64, 40), color=(100, 130, 170)).save(
+                preview_buffer, format="JPEG"
+            )
+            exiftool = _StubExifTool(
+                {
+                    "Make": "DJI",
+                    "Model": "QA Drone",
+                    "RawImageWidth": 8064,
+                    "RawImageHeight": 6048,
+                    "DateTimeOriginal": "2025:01:02 03:04:05",
+                },
+                preview_buffer.getvalue(),
+            )
+
+            result = PhotoManager(exiftool=exiftool).import_files([path])
+
+            self.assertEqual(len(result.photos), 1)
+            self.assertEqual(result.photos[0].camera, "DJI QA Drone")
+            self.assertEqual(result.photos[0].display_dimensions, "8064 × 6048")
+            self.assertTrue(result.photos[0].thumbnail_data)
+            self.assertEqual(exiftool.preview_path, path)
+            self.assertEqual(path.read_bytes(), b"generated DNG dispatch sample")
+
+    def test_invalid_raw_files_without_raw_dimensions_are_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            paths = []
+            for extension in (".arw", ".dng"):
+                path = Path(directory) / f"not-a-raw-file{extension}"
+                path.write_bytes(b"not a RAW file")
+                paths.append(path)
+
+            result = PhotoManager(exiftool=_StubExifTool()).import_files(paths)
+
+            self.assertEqual(result.photos, [])
+            self.assertEqual(
+                sum("Invalid or unreadable image" in warning for warning in result.warnings),
+                2,
+            )
+
     def test_converts_west_and_south_exif_coordinates(self) -> None:
         coordinate = _coordinate((12, 30, 0), "S")
         self.assertAlmostEqual(coordinate or 0, -12.5)

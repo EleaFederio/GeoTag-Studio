@@ -8,10 +8,12 @@ import sys
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
+from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 from app.main_window import MainWindow
 from app.ui.map_panel import register_map_url_scheme
+from app.runtime_paths import resource_path
 
 
 def _configure_logging() -> None:
@@ -44,6 +46,7 @@ def main() -> int:
         application = QApplication(sys.argv)
         application.setApplicationName("GeoTag Studio")
         application.setOrganizationName("GeoTag Studio")
+        application.setWindowIcon(QIcon(str(resource_path("resources/icons/geotag-studio.ico"))))
 
         window = MainWindow()
         window.show()

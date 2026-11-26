@@ -140,12 +140,24 @@ class MapPanelTests(unittest.TestCase):
                     coordinate_loop.quit(),
                 )
             )
+            click_result: list[str] = []
+            click_loop = QEventLoop()
             panel.view.page().runJavaScript(
-                "gpsBridge.coordinatesSelected(12.5, -45.5)"
+                "(() => { const map = document.getElementById('map'); "
+                "const bounds = map.getBoundingClientRect(); "
+                "map.dispatchEvent(new MouseEvent('click', {bubbles:true, "
+                "clientX:bounds.left + bounds.width / 2, "
+                "clientY:bounds.top + bounds.height / 2})); return 'clicked'; })()",
+                lambda value: (click_result.append(str(value)), click_loop.quit()),
             )
+            QTimer.singleShot(2000, click_loop.quit)
+            click_loop.exec()
+            self.assertEqual(click_result, ["clicked"])
             QTimer.singleShot(2000, coordinate_loop.quit)
             coordinate_loop.exec()
-            self.assertEqual(coordinates, [(12.5, -45.5)])
+            self.assertEqual(len(coordinates), 1)
+            self.assertTrue(-90 <= coordinates[0][0] <= 90)
+            self.assertTrue(-180 <= coordinates[0][1] <= 180)
 
             result: list[str] = []
             panel.view.page().runJavaScript(

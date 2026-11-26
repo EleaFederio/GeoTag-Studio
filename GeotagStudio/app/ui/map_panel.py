@@ -48,11 +48,12 @@ from PySide6.QtWidgets import (
 
 from app.gps_editor import GPSCoordinates
 from app.photo_manager import PhotoRecord
+from app.runtime_paths import resource_path
 
 logger = logging.getLogger(__name__)
 _MAP_SCHEME = b"geotag"
 _MAP_SCHEME_REGISTERED = False
-_MAP_PAGE = Path(__file__).resolve().parents[2] / "resources" / "maps" / "index.html"
+_MAP_PAGE = resource_path("resources/maps/index.html")
 _MAP_ROOT = _MAP_PAGE.parent.resolve()
 _OSM_ATTRIBUTION = (
     '&copy; <a href="https://www.openstreetmap.org/copyright">'
@@ -332,6 +333,7 @@ class MapPanel(QFrame):
     map_center_changed = Signal(float, float, int)
     map_ready = Signal()
     error_occurred = Signal(str)
+    source_changed = Signal(str, str)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -340,6 +342,7 @@ class MapPanel(QFrame):
         self._gpx_preview: tuple[list[list[list[float]]], list[dict[str, object]]] | None = None
         self._photos: list[PhotoRecord] = []
         self._selected_path = ""
+        self._default_zoom = 2
         self._tile_source: TileSource | None = None
         self._tile_config: tuple[str, str, str, int] = (
             "online",
@@ -452,6 +455,42 @@ class MapPanel(QFrame):
         if self._ready:
             self.view.page().runJavaScript("GeoTagMap.zoomToSelected()")
 
+    def set_default_zoom(self, zoom: int) -> None:
+        """Set the map's initial zoom without changing existing photo coordinates."""
+        zoom = max(1, min(int(zoom), 19))
+        self._default_zoom = zoom
+        if self._ready:
+            self.view.page().runJavaScript(f"GeoTagMap.setDefaultZoom({zoom})")
+
+    def configure_default_source(self, mode: str, path: Path | None = None) -> None:
+        """Apply a persisted online, XYZ-folder, or MBTiles map source."""
+        if mode == "online":
+            self._tile_source = None
+            self._tile_handler.set_source(None)
+            self._tile_config = ("online", "", _OSM_ATTRIBUTION, 19)
+            index = 0
+        elif mode == "xyz":
+            if path is None:
+                raise ValueError("Choose an offline XYZ tile directory.")
+            source = XYZTileSource(path)
+            self._set_local_source(source, notify=False)
+            index = 1
+        elif mode == "mbtiles":
+            if path is None:
+                raise ValueError("Choose an MBTiles database file.")
+            source = MBTilesTileSource(path)
+            self._set_local_source(source, notify=False)
+            index = 2
+        else:
+            raise ValueError(f"Unknown map source: {mode}")
+        with_block = self._mode_combo.blockSignals(True)
+        try:
+            self._mode_combo.setCurrentIndex(index)
+        finally:
+            self._mode_combo.blockSignals(with_block)
+        self._source_button.setEnabled(index != 0)
+        self._apply_tile_config()
+
     def _send_photos(self) -> None:
         payload: list[dict[str, object]] = []
         for photo in self._photos:
@@ -491,6 +530,7 @@ class MapPanel(QFrame):
             self._tile_handler.set_source(None)
             self._tile_config = ("online", "", _OSM_ATTRIBUTION, 19)
             self._apply_tile_config()
+            self.source_changed.emit("online", "")
         elif mode == "xyz":
             self._choose_xyz_directory()
         elif mode == "mbtiles":
@@ -535,7 +575,7 @@ class MapPanel(QFrame):
             return
         self._set_local_source(source)
 
-    def _set_local_source(self, source: TileSource) -> None:
+    def _set_local_source(self, source: TileSource, *, notify: bool = True) -> None:
         self._tile_source = source
         self._tile_handler.set_source(source)
         self._tile_config = (
@@ -548,6 +588,9 @@ class MapPanel(QFrame):
         self._status_label.setText(
             f"Offline map: {source.attribution} · tiles are read locally"
         )
+        if notify:
+            mode = "xyz" if isinstance(source, XYZTileSource) else "mbtiles"
+            self.source_changed.emit(mode, str(source.directory if isinstance(source, XYZTileSource) else source.database_path))
 
     def _apply_tile_config(self) -> None:
         if not self._ready:
@@ -566,6 +609,7 @@ class MapPanel(QFrame):
     def _on_map_ready(self) -> None:
         self._ready = True
         self._apply_tile_config()
+        self.set_default_zoom(self._default_zoom)
         self._send_photos()
         self._send_gpx_preview()
         self._status_label.setText(self._map_status_text())

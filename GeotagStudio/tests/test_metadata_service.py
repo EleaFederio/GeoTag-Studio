@@ -103,6 +103,53 @@ class MetadataServiceTests(unittest.TestCase):
             [{"EXIF:ImageDescription": "Verified description"}],
         )
 
+    def test_disabled_archival_backup_still_uses_safety_snapshot_during_write(self) -> None:
+        original = self.service.load(self.photo_path)
+        service = MetadataService(
+            exiftool=self.exiftool,
+            backup_directory=self.root / "temporary-backups",
+            automatic_backup=False,
+        )
+        result = service.write(
+            self.photo_path, original, {"image_description": "Updated without archive"}
+        )
+        self.assertIsNone(result.backup_path)
+        self.assertEqual(list((self.root / "temporary-backups").glob("*.bak")), [])
+
+    def test_batch_callback_keeps_recovery_backup_when_archival_backup_is_disabled(self) -> None:
+        original = self.service.load(self.photo_path)
+        service = MetadataService(
+            exiftool=self.exiftool,
+            backup_directory=self.root / "callback-backups",
+            automatic_backup=False,
+        )
+        backups: list[Path] = []
+        result = service.write(
+            self.photo_path,
+            original,
+            {"image_description": "Batch value"},
+            backup_callback=backups.append,
+        )
+        self.assertEqual(result.backup_path, backups[0])
+        self.assertTrue(backups[0].is_file())
+
+    def test_prunes_only_expired_backup_files(self) -> None:
+        directory = self.root / "retention"
+        directory.mkdir()
+        old = directory / "old.bak"
+        recent = directory / "recent.bak"
+        old.write_bytes(b"old")
+        recent.write_bytes(b"recent")
+        import os
+        now = 10_000_000
+        os.utime(old, (now - 60 * 86400, now - 60 * 86400))
+        os.utime(recent, (now - 1000, now - 1000))
+        service = MetadataService(exiftool=self.exiftool, backup_directory=directory)
+        removed = service.prune_backups(30, now=now)
+        self.assertEqual(removed, 1)
+        self.assertFalse(old.exists())
+        self.assertTrue(recent.exists())
+
     def test_invalid_values_are_rejected_before_backup_or_write(self) -> None:
         original = self.service.load(self.photo_path)
         changes = dict(original.values)

@@ -4,6 +4,7 @@ __pycache__/
 .pytest_cache/
 .coverage
 *.spec
+!packaging/geotag_studio.spec
 build/
 dist/
 *.db

@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import Signal
+from datetime import datetime
+
+from PySide6.QtCore import QDateTime, Signal
 from PySide6.QtWidgets import (
+    QDateTimeEdit,
     QDialog,
     QDialogButtonBox,
     QGridLayout,
+    QHBoxLayout,
     QLabel,
     QLineEdit,
     QPlainTextEdit,
@@ -28,6 +32,7 @@ class MetadataEditorDialog(QDialog):
     """Edit one photo's fields while showing both original and proposed values."""
 
     restore_requested = Signal()
+    pick_gps_requested = Signal()
 
     def __init__(
         self,
@@ -92,7 +97,22 @@ class MetadataEditorDialog(QDialog):
             self._modified_fields[field.key] = modified_widget
             grid.addWidget(label, row, 0)
             grid.addWidget(original_widget, row, 1)
-            grid.addWidget(modified_widget, row, 2)
+            if field.key in {"datetime_original", "create_date", "modify_date"}:
+                editor_row = QWidget()
+                editor_layout = QHBoxLayout(editor_row)
+                editor_layout.setContentsMargins(0, 0, 0, 0)
+                editor_layout.setSpacing(6)
+                editor_layout.addWidget(modified_widget, 1)
+                picker = QPushButton("Pick…")
+                picker.setObjectName(f"dateTimePicker_{field.key}")
+                picker.setToolTip(f"Choose the date and time for {field.label}")
+                picker.clicked.connect(
+                    lambda _checked=False, key=field.key: self._open_date_time_picker(key)
+                )
+                editor_layout.addWidget(picker)
+                grid.addWidget(editor_row, row, 2)
+            else:
+                grid.addWidget(modified_widget, row, 2)
             row += 1
 
         scroll.setWidget(content)
@@ -104,11 +124,18 @@ class MetadataEditorDialog(QDialog):
         layout.addWidget(self._validation_message)
 
         actions = QGridLayout()
+        self._pick_gps_button = QPushButton("Pick GPS from map…")
+        self._pick_gps_button.setObjectName("secondaryButton")
+        self._pick_gps_button.setToolTip(
+            "Choose a point on the map and fill the modified latitude and longitude fields"
+        )
+        self._pick_gps_button.clicked.connect(self.pick_gps_requested.emit)
+        actions.addWidget(self._pick_gps_button, 0, 1)
         self._restore_button = QPushButton("Restore newest backup")
         self._restore_button.setObjectName("secondaryButton")
         self._restore_button.clicked.connect(self.restore_requested.emit)
         actions.addWidget(self._restore_button, 0, 0)
-        actions.setColumnStretch(1, 1)
+        actions.setColumnStretch(2, 1)
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Save
             | QDialogButtonBox.StandardButton.Cancel
@@ -120,8 +147,16 @@ class MetadataEditorDialog(QDialog):
         self._save_button.setText("Save metadata")
         self._save_button.clicked.connect(self._validate_and_accept)
         buttons.rejected.connect(self.reject)
-        actions.addWidget(buttons, 0, 2)
+        actions.addWidget(buttons, 0, 3)
         layout.addLayout(actions)
+
+    def set_gps_coordinates(self, latitude: float, longitude: float) -> None:
+        """Set proposed GPS coordinates without writing metadata to the photo."""
+        self._modified_fields["gps_latitude"].setText(f"{latitude:.7f}")
+        self._modified_fields["gps_longitude"].setText(f"{longitude:.7f}")
+        self._validation_message.setText(
+            "Map location selected. Save metadata to apply it to this photo."
+        )
 
     @staticmethod
     def _new_field_widget(multiline: bool, read_only: bool) -> QLineEdit | QPlainTextEdit:
@@ -146,6 +181,13 @@ class MetadataEditorDialog(QDialog):
                 values[key] = field.text()
         return values
 
+    def set_defaults(self, defaults: dict[str, str]) -> None:
+        """Prefill empty editable fields as suggestions; saving remains explicit."""
+        for key, value in defaults.items():
+            field = self._modified_fields.get(key)
+            if field is not None and not self.metadata.values.get(key, "").strip() and value:
+                self._set_field_text(field, value)
+
     def set_metadata(self, metadata: MetadataDocument) -> None:
         """Refresh original and modified columns after loading or restoring."""
         self.metadata = metadata
@@ -162,6 +204,40 @@ class MetadataEditorDialog(QDialog):
             else "No backups available"
         )
         self._validation_message.clear()
+
+    def _open_date_time_picker(self, key: str) -> None:
+        """Choose one EXIF wall-clock timestamp without timezone conversion."""
+        field = self._modified_fields[key]
+        raw = field.text().strip() if isinstance(field, QLineEdit) else ""
+        try:
+            initial = datetime.strptime(raw, "%Y-%m-%d %H:%M:%S")
+        except ValueError:
+            initial = datetime.now().replace(microsecond=0)
+        picker = QDialog(self)
+        picker.setWindowTitle("Choose date and time")
+        picker_layout = QVBoxLayout(picker)
+        picker_layout.addWidget(QLabel(
+            "Set the EXIF wall-clock value. The timezone offset is edited separately."
+        ))
+        editor = QDateTimeEdit(QDateTime(initial.year, initial.month, initial.day,
+                                         initial.hour, initial.minute, initial.second))
+        editor.setObjectName("metadataDateTimePicker")
+        editor.setDisplayFormat("yyyy-MM-dd HH:mm:ss")
+        editor.setCalendarPopup(True)
+        picker_layout.addWidget(editor)
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(picker.accept)
+        buttons.rejected.connect(picker.reject)
+        picker_layout.addWidget(buttons)
+        if picker.exec() == QDialog.DialogCode.Accepted:
+            # Format the selected wall-clock components directly; do not convert
+            # through UTC or apply the operating system's timezone offset.
+            field.setText(editor.dateTime().toString("yyyy-MM-dd HH:mm:ss"))
+            self._validation_message.setText(
+                "Date/time updated in the modified value. Save metadata to apply it."
+            )
 
     @staticmethod
     def _set_field_text(field: QLineEdit | QPlainTextEdit, value: str) -> None:

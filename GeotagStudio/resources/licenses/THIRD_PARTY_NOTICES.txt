@@ -1,0 +1,44 @@
+GeoTag Studio third-party notices
+=================================
+
+This distribution includes or uses the following third-party components.
+Their license terms remain applicable to those components.
+
+Python 3.12 runtime
+  Python Software Foundation License; see Python-LICENSE.txt.
+  https://docs.python.org/3/license.html
+
+Qt for Python / PySide6 and Qt WebEngine
+  PySide6 package metadata identifies LGPL-3.0-only, GPL-2.0-only,
+  GPL-3.0-only, or commercial licensing options. Qt runtime components are
+  subject to their component-specific terms. The application dynamically
+  uses the Qt libraries. See the Qt license and third-party component lists:
+  https://doc.qt.io/qtforpython-6/overviews/qtdoc-lgpl.html
+  https://doc.qt.io/qtforpython-6/licenses.html
+  https://doc.qt.io/qt-6/licensing.html
+
+Pillow
+  MIT-CMU; see Pillow-LICENSE.txt.
+  https://pillow.readthedocs.io/en/stable/about.html#license
+
+ExifTool Windows package
+  ExifTool is distributed under GNU GPL version 3; see ExifTool-GPL-3.0.txt
+  and the license in tools/exiftool_files/LICENSE. The Windows package also
+  includes the package README and Strawberry Perl license archive at
+  tools/exiftool_files/readme_windows.txt and
+  tools/exiftool_files/Licenses_Strawberry_Perl.zip.
+  https://exiftool.org/
+
+Leaflet
+  BSD 2-Clause license; see resources/maps/leaflet/LICENSE.
+  https://leafletjs.com/
+
+OpenStreetMap map data and tiles
+  Online map tiles and data are provided by OpenStreetMap contributors and
+  remain subject to the Open Database License and tile usage policy.
+  https://www.openstreetmap.org/copyright
+  https://operations.osmfoundation.org/policies/tiles/
+
+No application-level license is asserted by this notice. GeoTag Studio's
+distribution terms must be supplied by the project owner if redistribution
+requires them.

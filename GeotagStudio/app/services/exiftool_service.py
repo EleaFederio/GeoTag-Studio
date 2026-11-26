@@ -7,8 +7,11 @@ import logging
 import os
 import shutil
 import subprocess
+import uuid
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
+
+from app.runtime_paths import resource_path
 
 logger = logging.getLogger(__name__)
 
@@ -97,8 +100,7 @@ class ExifToolService:
             if discovered:
                 return discovered
 
-        project_tools = Path(__file__).resolve().parents[2] / "tools"
-        bundled_executable = project_tools / "exiftool.exe"
+        bundled_executable = resource_path("tools/exiftool.exe")
         if bundled_executable.is_file():
             return str(bundled_executable)
         raise ExifToolUnavailableError(
@@ -157,6 +159,16 @@ class ExifToolService:
                 progress_callback(completed, len(paths))
         return result_by_path
 
+    def version(self) -> str:
+        """Return the installed ExifTool version string."""
+        result = self._run_text([self.executable, "-ver"])
+        if result.returncode != 0:
+            raise ExifToolError(result.stderr.strip() or "ExifTool version check failed.")
+        version = result.stdout.strip()
+        if not version:
+            raise ExifToolError("ExifTool returned an empty version string.")
+        return version
+
     def extract_embedded_preview(self, path: Path) -> bytes | None:
         """Extract the first usable JPEG preview embedded in a raw photo."""
         executable = self.executable
@@ -199,6 +211,98 @@ class ExifToolService:
             logger.warning(
                 "ExifTool reported while writing metadata: %s", result.stderr.strip()
             )
+
+    def copy_metadata(self, source: Path, destination: Path) -> None:
+        """Copy writable EXIF/IPTC/XMP metadata to a rendered derivative.
+
+        Pixel dimensions are discovered from the destination image. Orientation
+        is reset because the renderer applies the source orientation to pixels.
+        """
+        if not source.is_file() or not destination.is_file():
+            raise ExifToolError("Source and destination images must both exist.")
+        arguments = [
+            self.executable,
+            "-overwrite_original",
+            "-P",
+            "-TagsFromFile",
+            str(source.resolve()),
+            "-all:all",
+            "-unsafe",
+            "-Orientation#=1",
+            str(destination.resolve()),
+        ]
+        result = self._run_text(arguments)
+        if result.returncode != 0:
+            raise ExifToolError(
+                result.stderr.strip() or "ExifTool could not preserve source metadata."
+            )
+        if result.stderr.strip():
+            logger.warning("ExifTool reported while copying metadata: %s", result.stderr.strip())
+
+    def write_xmp_sidecar(
+        self, source: Path, updates: Mapping[str, TagValue],
+        backup_callback: Callable[[Path, Path | None], None] | None = None,
+    ) -> tuple[Path, Path | None]:
+        """Write an XMP sidecar while leaving the source image bytes untouched."""
+        sidecar = source.with_name(source.name + ".xmp")
+        temporary = sidecar.with_name(f".{sidecar.stem}.{uuid.uuid4().hex}.tmp.xmp")
+        backup: Path | None = None
+        try:
+            if sidecar.is_file():
+                import shutil
+
+                shutil.copy2(sidecar, temporary)
+            else:
+                arguments = [
+                    self.executable,
+                    "-tagsFromFile",
+                    str(source.resolve()),
+                    "-o",
+                    str(temporary.resolve()),
+                    "-XMP:all",
+                ]
+                result = self._run_text(arguments)
+                if result.returncode != 0:
+                    raise ExifToolError(result.stderr.strip() or "ExifTool could not create the XMP sidecar.")
+            self.write_tags(temporary, updates)
+            if not temporary.is_file() or temporary.stat().st_size == 0:
+                raise ExifToolError("ExifTool did not create a non-empty XMP sidecar.")
+            verify_arguments = [
+                self.executable, "-json", "-G1", "-a", "-n",
+                *[f"-{tag}" for tag in updates], str(temporary.resolve()),
+            ]
+            verified = self._run_text(verify_arguments)
+            if verified.returncode != 0:
+                raise ExifToolError(verified.stderr.strip() or "ExifTool could not verify the XMP sidecar.")
+            try:
+                records = json.loads(verified.stdout)
+            except json.JSONDecodeError as error:
+                raise ExifToolError(f"ExifTool returned invalid sidecar verification data: {error}") from error
+            if not isinstance(records, list) or not records or not isinstance(records[0], dict):
+                raise ExifToolError("ExifTool returned no sidecar metadata for verification.")
+            record = records[0]
+            for tag, expected in updates.items():
+                actual = next(
+                    (value for key, value in record.items() if key == tag or key.endswith(":" + tag.split(":", 1)[-1])),
+                    None,
+                )
+                expected_values = expected if isinstance(expected, (list, tuple)) else [expected]
+                actual_values = actual if isinstance(actual, list) else [actual]
+                if actual is None or sorted(map(str, expected_values)) != sorted(map(str, actual_values)):
+                    raise ExifToolError(f"ExifTool did not verify sidecar tag {tag}.")
+            if sidecar.exists():
+                from datetime import datetime, timezone
+                import shutil
+
+                stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
+                backup = sidecar.with_name(f"{sidecar.name}.{stamp}.bak")
+                shutil.copy2(sidecar, backup)
+            if backup_callback is not None:
+                backup_callback(sidecar, backup)
+            os.replace(temporary, sidecar)
+        finally:
+            temporary.unlink(missing_ok=True)
+        return sidecar, backup
 
     def _run_text(self, arguments: list[str]) -> subprocess.CompletedProcess[str]:
         try:

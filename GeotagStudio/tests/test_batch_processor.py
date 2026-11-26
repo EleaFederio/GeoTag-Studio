@@ -9,9 +9,9 @@ from pathlib import Path
 
 from PySide6.QtCore import QThreadPool
 
-from app.batch_processor import BatchJob, BatchProcessor, BatchWorker
+from app.batch_processor import BatchJob, BatchProcessor, BatchWorker, build_output_path_map
 from app.date_time_editor import DateTimeCorrection
-from app.services.metadata_service import MetadataDocument, MetadataWriteResult
+from app.services.metadata_service import MetadataDocument, MetadataError, MetadataWriteResult
 
 
 class _MemoryMetadataService:
@@ -38,7 +38,7 @@ class _MemoryMetadataService:
             ),
         )
 
-    def write(self, path: Path, original: MetadataDocument, changes):
+    def write(self, path: Path, original: MetadataDocument, changes, backup_callback=None):
         if path in self.fail_once:
             self.fail_once.remove(path)
             raise RuntimeError("simulated write failure")
@@ -51,9 +51,19 @@ class _MemoryMetadataService:
             MetadataDocument(path, values), None, tuple(normalized)
         )
 
-    def remove_gps(self, path: Path, original: MetadataDocument):
+    def remove_gps(self, path: Path, original: MetadataDocument, backup_callback=None):
         self.writes.append((path, {"remove_gps": "true"}))
         return MetadataWriteResult(original, None, ("gps_latitude",))
+
+
+class _SidecarFallbackService(_MemoryMetadataService):
+    def write(self, path, original, changes, backup_callback=None):
+        raise MetadataError("Metadata write failed; the original file was restored. Details: unsupported writer.")
+
+    def write_xmp_sidecar(self, path, original, changes):
+        sidecar = path.with_name(path.name + ".xmp")
+        sidecar.write_text("<xmp/>" + str(changes), encoding="utf-8")
+        return sidecar, None
 
 
 class BatchProcessorTests(unittest.TestCase):
@@ -181,6 +191,36 @@ class BatchProcessorTests(unittest.TestCase):
 
         self.assertEqual(len(self.service.write_threads), 1)
         self.assertNotEqual(self.service.write_threads[0], main_thread)
+
+    def test_output_mapping_preserves_folders_and_disambiguates_collisions(self) -> None:
+        first = self.root / "session" / "left" / "same.jpg"
+        second = self.root / "session" / "right" / "same.jpg"
+        first.parent.mkdir(parents=True)
+        second.parent.mkdir(parents=True)
+        first.write_bytes(b"a")
+        second.write_bytes(b"b")
+        output = self.root / "export"
+        paths = build_output_path_map([first, second], output)
+        self.assertEqual(paths[first].relative_to(output), Path("left") / "same.jpg")
+        self.assertEqual(paths[second].relative_to(output), Path("right") / "same.jpg")
+        self.assertNotEqual(paths[first], paths[second])
+
+    def test_output_mapping_avoids_existing_destination(self) -> None:
+        output = self.root / "existing-output"
+        expected = output / self.root.name / self.paths[0].name
+        expected.parent.mkdir(parents=True)
+        expected.write_bytes(b"keep")
+        mapping = build_output_path_map([self.paths[0]], output)
+        self.assertNotEqual(mapping[self.paths[0]], expected)
+        self.assertEqual(expected.read_bytes(), b"keep")
+
+    def test_direct_write_failure_falls_back_to_sidecar_without_changing_source(self) -> None:
+        processor = BatchProcessor(_SidecarFallbackService())  # type: ignore[arg-type]
+        summary = processor.process([BatchJob(self.paths[0], {"image_description": "Trip"})])
+        self.assertEqual(summary.successful_files, 1)
+        self.assertEqual(self.paths[0].read_bytes(), b"original photo bytes")
+        self.assertTrue(summary.results[0].sidecar_path.is_file())
+        self.assertIn("sidecar", summary.results[0].message.casefold())
 
 
 if __name__ == "__main__":

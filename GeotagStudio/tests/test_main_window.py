@@ -15,18 +15,27 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PIL import Image
 from PySide6.QtCore import (
     QDateTime,
+    QEventLoop,
     QMimeData,
     QPoint,
     QPointF,
     QSettings,
+    Signal,
     QThreadPool,
+    QTimer,
     QUrl,
     Qt,
 )
 from PySide6.QtGui import QDragEnterEvent, QDropEvent
-from PySide6.QtWidgets import QApplication, QDialog, QMessageBox
-
+from PySide6.QtWidgets import (
+    QApplication,
+    QDialog,
+    QMessageBox,
+    QWidget,
+)
 from app.main_window import MainWindow
+from app.batch_processor import BatchProcessor
+from app.database import ProcessingHistory
 from app.photo_manager import PhotoRecord
 from app.services.metadata_service import (
     METADATA_FIELDS,
@@ -61,18 +70,26 @@ class MainWindowTests(unittest.TestCase):
         cls._settings_directory.cleanup()
 
     def setUp(self) -> None:
-        self.window = MainWindow()
+        self._history_directory = tempfile.TemporaryDirectory()
+        history = ProcessingHistory(Path(self._history_directory.name) / "history.sqlite3")
+        with patch("app.main_window.ProcessingHistory", return_value=history):
+            self.window = MainWindow()
+        self.window._processing_history = history
+        self.window._batch_processor = BatchProcessor(
+            self.window._metadata_service, history
+        )
 
     def tearDown(self) -> None:
         QThreadPool.globalInstance().waitForDone(5000)
         self.application.processEvents()
         self.window.close()
+        self._history_directory.cleanup()
 
     def test_dashboard_is_selected_on_startup(self) -> None:
         self.assertEqual(self.window._page_title.text(), "Your workspace")
         self.assertTrue(self.window._navigation_buttons["dashboard"].isChecked())
 
-    def test_all_nine_navigation_items_select_their_pages(self) -> None:
+    def test_all_workspace_navigation_items_select_their_pages(self) -> None:
         emitted_pages: list[str] = []
         self.window.navigation_changed.connect(emitted_pages.append)
         self.window.navigate_to("settings")
@@ -87,9 +104,77 @@ class MainWindowTests(unittest.TestCase):
             emitted_pages, [page_id for page_id, *_ in self.window._PAGES]
         )
 
+    def test_selected_library_photo_opens_in_post_capture_editor(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "generated-editor-photo.jpg"
+            Image.new("RGB", (40, 30), (25, 80, 130)).save(path, format="JPEG")
+            photo = PhotoRecord.from_file(path)
+            self.window._gallery.add_photos([photo])
+            self.assertTrue(self.window._gallery.select_photo(path))
+            self.window._gallery._post_capture_button.click()
+            self.assertEqual(self.window._page_title.text(), "Post-capture editor")
+            self.assertEqual(self.window._post_capture_editor.photos, [photo])
+
     def test_unknown_page_is_rejected(self) -> None:
         with self.assertRaisesRegex(ValueError, "Unknown page: missing"):
             self.window.navigate_to("missing")
+
+    def test_settings_persist_paths_timezone_backup_and_map_preferences(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.window._default_import_path.setText(str(root))
+            self.window._save_directory_setting(self.window._default_import_path, "import_directory")
+            self.window._default_timezone.setText("+08:00")
+            self.window._save_metadata_defaults()
+            self.window._map_zoom_spin.setValue(8)
+            self.window._automatic_backup.setChecked(False)
+            self.window._save_backup_settings()
+
+            self.assertEqual(self.window._settings.value("import_directory"), str(root))
+            self.assertEqual(self.window._settings.value("default_timezone"), "+08:00")
+            self.assertEqual(self.window._settings.value("map_default_zoom", type=int), 8)
+            self.assertFalse(self.window._metadata_service.automatic_backup)
+            self.assertEqual(self.window._language_combo.count(), 1)
+
+    def test_application_starts_with_saved_offline_map_source(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            tiles = root / "tiles"
+            tile = tiles / "0" / "0" / "0.png"
+            tile.parent.mkdir(parents=True)
+            Image.new("RGB", (2, 2), color=(45, 120, 200)).save(tile)
+            settings = QSettings("GeoTag Studio", "GeoTag Studio")
+            old_mode = settings.value("map_source")
+            old_path = settings.value("offline_map_path")
+            settings.setValue("map_source", "xyz")
+            settings.setValue("offline_map_path", str(tiles))
+            with patch(
+                "app.main_window.ProcessingHistory",
+                return_value=self.window._processing_history,
+            ):
+                offline_window = MainWindow()
+            try:
+                panel = offline_window._map_panel
+                self.assertEqual(panel._tile_config[0], "offline")
+                self.assertEqual(panel._tile_source.directory, tiles.resolve())
+                panel.show()
+                if not panel._ready:
+                    ready_loop = QEventLoop()
+                    panel.map_ready.connect(ready_loop.quit)
+                    QTimer.singleShot(8000, ready_loop.quit)
+                    ready_loop.exec()
+                self.assertTrue(panel._ready)
+                self.assertEqual(panel._tile_config[0], "offline")
+            finally:
+                offline_window.close()
+                if old_mode is None:
+                    settings.remove("map_source")
+                else:
+                    settings.setValue("map_source", old_mode)
+                if old_path is None:
+                    settings.remove("offline_map_path")
+                else:
+                    settings.setValue("offline_map_path", old_path)
 
     def test_gallery_filter_and_checkbox_selection_update_inspector(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -223,8 +308,14 @@ class MainWindowTests(unittest.TestCase):
         service = MetadataService(backup_directory=Path(tempfile.gettempdir()) / "metadata-test-backups")
         dialog = MetadataEditorDialog(document, service, self.window)
         dialog._modified_fields["image_description"].setText("Coastal trail")
-        dialog._modified_fields["gps_latitude"].setText("48.5")
-        dialog._modified_fields["gps_longitude"].setText("-123.25")
+        picked: list[bool] = []
+        dialog.pick_gps_requested.connect(lambda: picked.append(True))
+        dialog._pick_gps_button.click()
+        dialog.set_gps_coordinates(48.5, -123.25)
+        self.assertEqual(picked, [True])
+        self.assertEqual(dialog._modified_fields["gps_latitude"].text(), "48.5000000")
+        self.assertEqual(dialog._modified_fields["gps_longitude"].text(), "-123.2500000")
+        self.assertEqual(document.values["gps_latitude"], "")
 
         self.assertEqual(dialog._original_fields["camera_make"].text(), "Example Camera")
         self.assertEqual(
@@ -242,6 +333,44 @@ class MainWindowTests(unittest.TestCase):
         dialog._modified_fields["gps_latitude"].setText("48.5")
         dialog._validate_and_accept()
         self.assertEqual(dialog.result(), QDialog.DialogCode.Accepted)
+        dialog.close()
+
+    def test_map_picker_click_populates_metadata_editor_gps_fields(self) -> None:
+        values = {field.key: "" for field in METADATA_FIELDS}
+        document = MetadataDocument(Path("map-picked.jpg"), values)
+        dialog = MetadataEditorDialog(document, self.window._metadata_service, self.window)
+        picker_maps = []
+
+        class _MapStub(QWidget):
+            coordinates_selected = Signal(float, float)
+            map_ready = Signal()
+
+            def __init__(self, parent=None):
+                super().__init__(parent)
+                picker_maps.append(self)
+                self._ready = False
+
+            def configure_default_source(self, mode, path=None):
+                self.configured = (mode, path)
+
+            def set_photos(self, photos, selected):
+                self.photos = photos, selected
+
+            def set_edited_location(self, coordinates, zoom=False):
+                self.initial_location = coordinates, zoom
+
+        def select_point():
+            picker_maps[0].coordinates_selected.emit(14.5995, 120.9842)
+            return QDialog.DialogCode.Accepted
+
+        with patch("app.main_window.MapPanel", _MapStub), patch.object(
+            QDialog, "exec", autospec=True, side_effect=select_point
+        ):
+            self.window._pick_metadata_gps(dialog)
+
+        self.assertEqual(dialog._modified_fields["gps_latitude"].text(), "14.5995000")
+        self.assertEqual(dialog._modified_fields["gps_longitude"].text(), "120.9842000")
+        self.assertEqual(document.values["gps_latitude"], "")
         dialog.close()
 
     def test_selecting_a_photo_loads_its_metadata_asynchronously(self) -> None:
@@ -357,7 +486,11 @@ class MainWindowTests(unittest.TestCase):
             self.window._metadata_service = service
             self.window._gallery.add_photos(photos)
             self.window._gallery.select_all()
-            self.window._apply_gps_coordinates(GPSCoordinates(37.7749, -122.4194))
+            with patch(
+                "app.main_window.QMessageBox.question",
+                return_value=QMessageBox.StandardButton.Yes,
+            ):
+                self.window._apply_gps_coordinates(GPSCoordinates(37.7749, -122.4194))
             self.assertTrue(QThreadPool.globalInstance().waitForDone(5000))
             self.application.processEvents()
 

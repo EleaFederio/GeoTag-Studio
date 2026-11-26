@@ -39,6 +39,8 @@ class BatchProcessingPanel(QWidget):
     cancel_requested = Signal()
     retry_requested = Signal()
     report_requested = Signal()
+    history_requested = Signal()
+    recovery_requested = Signal()
     output_browse_requested = Signal()
     operation_changed = Signal(str)
 
@@ -150,13 +152,21 @@ class BatchProcessingPanel(QWidget):
         self.retry_button.setObjectName("secondaryButton")
         self.retry_button.setEnabled(False)
         self.retry_button.clicked.connect(self.retry_requested.emit)
-        self.report_button = QPushButton("Save error report…")
+        self.report_button = QPushButton("Save processing report…")
         self.report_button.setObjectName("secondaryButton")
         self.report_button.setEnabled(False)
         self.report_button.clicked.connect(self.report_requested.emit)
+        self.history_button = QPushButton("Edit history…")
+        self.history_button.setObjectName("secondaryButton")
+        self.history_button.clicked.connect(self.history_requested.emit)
+        self.recovery_button = QPushButton("Recover interrupted edits…")
+        self.recovery_button.setObjectName("secondaryButton")
+        self.recovery_button.clicked.connect(self.recovery_requested.emit)
         actions.addWidget(self.cancel_button)
         actions.addWidget(self.retry_button)
         actions.addWidget(self.report_button)
+        actions.addWidget(self.history_button)
+        actions.addWidget(self.recovery_button)
         actions.addStretch(1)
         status_layout.addLayout(actions)
         self.log = QPlainTextEdit()
@@ -345,6 +355,8 @@ class BatchProcessingPanel(QWidget):
 
     def set_retry_available(self, available: bool) -> None:
         self.retry_button.setEnabled(available)
+
+    def set_report_available(self, available: bool) -> None:
         self.report_button.setEnabled(available)
 
     def _update_process_enabled(self) -> None:

@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from fractions import Fraction
 from pathlib import Path
-from typing import Mapping, Sequence
+from typing import Callable, Mapping, Sequence
 
 from app.photo_manager import SUPPORTED_EXTENSIONS
 from app.services.exiftool_service import (
@@ -163,6 +163,7 @@ class MetadataService:
         self,
         exiftool: ExifToolService | None = None,
         backup_directory: Path | None = None,
+        automatic_backup: bool = True,
     ) -> None:
         self.exiftool = exiftool or ExifToolService()
         if backup_directory is None:
@@ -171,6 +172,35 @@ class MetadataService:
             )
             backup_directory = local_app_data / "GeoTag Studio" / "backups"
         self.backup_directory = backup_directory
+        # A safety snapshot is always made before a write. When archival backup
+        # retention is disabled it is removed only after a successful verification.
+        self.automatic_backup = automatic_backup
+
+    def prune_backups(
+        self,
+        retention_days: int | None,
+        *,
+        now: float | None = None,
+        preserve: set[Path] | None = None,
+    ) -> int:
+        """Remove expired service backups; None keeps every backup."""
+        if retention_days is None or not self.backup_directory.is_dir():
+            return 0
+        import time
+
+        cutoff = (time.time() if now is None else now) - retention_days * 86400
+        protected = {path.resolve() for path in (preserve or set())}
+        removed = 0
+        for backup in self.backup_directory.glob("*.bak"):
+            try:
+                if backup.resolve() in protected:
+                    continue
+                if backup.stat().st_mtime < cutoff:
+                    backup.unlink()
+                    removed += 1
+            except OSError:
+                logger.warning("Could not prune metadata backup %s", backup, exc_info=True)
+        return removed
 
     def load(self, path: Path) -> MetadataDocument:
         """Read all supported editor fields from a photo through ExifTool."""
@@ -223,6 +253,7 @@ class MetadataService:
         path: Path,
         original: MetadataDocument,
         changes: Mapping[str, str],
+        backup_callback: Callable[[Path], None] | None = None,
     ) -> MetadataWriteResult:
         """Back up, write changed fields, verify them, and roll back on failure."""
         self._validate_path(path)
@@ -248,12 +279,87 @@ class MetadataService:
             path,
             prepared.tag_updates,
             prepared.expected_values,
+            backup_callback,
         )
+
+    def write_xmp_sidecar(
+        self,
+        path: Path,
+        original: MetadataDocument,
+        changes: Mapping[str, str],
+        backup_callback: Callable[[Path, Path | None], None] | None = None,
+    ) -> tuple[Path, Path | None]:
+        """Write requested fields to a neighboring XMP sidecar, not the image."""
+        self._validate_path(path)
+        if self._path_key(original.path) != self._path_key(path):
+            raise MetadataError("The metadata snapshot belongs to a different photo.")
+        prepared = self.prepare_changes(original, changes)
+        if not prepared.expected_values:
+            raise MetadataError("There are no changed metadata fields to place in a sidecar.")
+        xmp_tags: dict[str, TagValue] = {}
+        text_map = {
+            "camera_make": "XMP-tiff:Make",
+            "camera_model": "XMP-tiff:Model",
+            "camera_serial": "XMP-aux:SerialNumber",
+            "lens_make": "XMP-aux:LensMake",
+            "lens_model": "XMP-aux:Lens",
+            "iso": "XMP-exif:ISOSpeedRatings",
+            "aperture": "XMP-exif:FNumber",
+            "shutter_speed": "XMP-exif:ExposureTime",
+            "exposure_compensation": "XMP-exif:ExposureCompensation",
+            "focal_length": "XMP-exif:FocalLength",
+            "flash": "XMP-exif:Flash",
+            "image_description": "XMP-dc:Description",
+            "artist": "XMP-dc:Creator",
+            "copyright": "XMP-dc:Rights",
+            "software": "XMP-xmp:CreatorTool",
+            "datetime_original": "XMP-exif:DateTimeOriginal",
+            "create_date": "XMP-xmp:CreateDate",
+            "modify_date": "XMP-xmp:ModifyDate",
+            "offset_time_original": "XMP-exif:OffsetTimeOriginal",
+            "offset_time_digitized": "XMP-exif:OffsetTimeDigitized",
+            "offset_time": "XMP-exif:OffsetTime",
+            "gps_latitude": "XMP-exif:GPSLatitude",
+            "gps_longitude": "XMP-exif:GPSLongitude",
+            "gps_altitude": "XMP-exif:GPSAltitude",
+            "gps_direction": "XMP-exif:GPSImgDirection",
+            "gps_date_stamp": "XMP-exif:GPSDateStamp",
+            "gps_time_stamp": "XMP-exif:GPSTimeStamp",
+        }
+        for key, value in prepared.expected_values.items():
+            tag = text_map.get(key)
+            if tag is not None:
+                xmp_tags[tag] = value
+        if "keywords" in prepared.expected_values:
+            xmp_tags["XMP-dc:Subject"] = [
+                item for item in prepared.expected_values["keywords"].splitlines() if item
+            ]
+        if len(xmp_tags) != len(prepared.expected_values):
+            missing = set(prepared.expected_values) - set(text_map) - {"keywords"}
+            if missing:
+                raise MetadataError("No XMP sidecar mapping exists for: " + ", ".join(sorted(missing)))
+        try:
+            sidecar = self.exiftool.write_xmp_sidecar(
+                path, xmp_tags, backup_callback=backup_callback
+            )
+        except ExifToolError as error:
+            raise MetadataError(f"Could not write XMP sidecar for {path.name}: {error}") from error
+        sidecar_path, sidecar_backup = sidecar
+        if not sidecar_path.is_file() or sidecar_path.stat().st_size == 0:
+            raise MetadataError(f"ExifTool did not verify a non-empty sidecar for {path.name}.")
+        if not self.automatic_backup and backup_callback is None and sidecar_backup is not None:
+            try:
+                sidecar_backup.unlink(missing_ok=True)
+                sidecar_backup = None
+            except OSError:
+                logger.warning("Could not remove temporary sidecar backup %s", sidecar_backup, exc_info=True)
+        return sidecar_path, sidecar_backup
 
     def remove_gps(
         self,
         path: Path,
         original: MetadataDocument,
+        backup_callback: Callable[[Path], None] | None = None,
     ) -> MetadataWriteResult:
         """Remove GPS groups, back up the source, and verify GPS fields are clear."""
         self._validate_path(path)
@@ -286,6 +392,7 @@ class MetadataService:
             path,
             updates,
             {key: "" for key in gps_fields},
+            backup_callback,
         )
 
     def _write_and_verify(
@@ -293,10 +400,13 @@ class MetadataService:
         path: Path,
         tag_updates: Mapping[str, TagValue],
         expected_values: Mapping[str, str],
+        backup_callback: Callable[[Path], None] | None = None,
     ) -> MetadataWriteResult:
         """Back up a source, write selected tags, and roll back on failed verification."""
         backup_path = self._create_backup(path)
         try:
+            if backup_callback is not None:
+                backup_callback(backup_path)
             self.exiftool.write_tags(path, tag_updates)
             verified = self.load(path)
             mismatched = [
@@ -323,9 +433,16 @@ class MetadataService:
                 f"Details: {error}. Backup: {backup_path}"
             ) from error
 
+        retained_backup = backup_path
+        if not self.automatic_backup and backup_callback is None:
+            try:
+                backup_path.unlink(missing_ok=True)
+                retained_backup = None
+            except OSError:
+                logger.warning("Could not remove temporary safety backup %s", backup_path, exc_info=True)
         return MetadataWriteResult(
             document=verified,
-            backup_path=backup_path,
+            backup_path=retained_backup,
             modified_fields=tuple(expected_values),
         )
 

@@ -43,6 +43,7 @@ class CameraProfileTests(unittest.TestCase):
         sony = next(profile for profile in builtin_profiles() if profile.profile_id == "sony-a7m3")
         canon = next(profile for profile in builtin_profiles() if profile.profile_id == "canon")
         self.assertIn(".arw", sony.application_formats)
+        self.assertIn(".dng", sony.application_formats)
         self.assertNotIn(".cr3", canon.application_formats)
         self.assertEqual(canon.camera_raw_formats, ("CR2", "CR3"))
 

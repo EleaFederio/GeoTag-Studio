@@ -22,6 +22,18 @@ from app.services.exiftool_service import (
 class ExifToolServiceTests(unittest.TestCase):
     """Verify ExifTool is called safely and its output is normalized."""
 
+    def test_detects_exiftool_version(self) -> None:
+        calls: list[list[str]] = []
+
+        def runner(arguments, **kwargs):
+            _ = kwargs
+            calls.append(arguments)
+            return subprocess.CompletedProcess(arguments, 0, stdout="13.10\n", stderr="")
+
+        service = ExifToolService(executable="exiftool.exe", runner=runner)
+        self.assertEqual(service.version(), "13.10")
+        self.assertEqual(calls, [["exiftool.exe", "-ver"]])
+
     def test_reads_json_metadata_for_unicode_file_paths(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "旅行 photo.jpg"
@@ -110,6 +122,69 @@ class ExifToolServiceTests(unittest.TestCase):
             self.assertIn("-IPTC:Keywords+=sea", arguments_seen)
             self.assertIn("-IPTC:Keywords+=cliffs", arguments_seen)
             self.assertEqual(arguments_seen[-1], str(path.resolve()))
+
+    def test_xmp_sidecar_write_preserves_source_and_backs_up_existing_sidecar(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "photo.arw"
+            source.write_bytes(b"raw sensor data")
+            sidecar = Path(str(source) + ".xmp")
+            sidecar.write_text("previous sidecar", encoding="utf-8")
+            commands: list[list[str]] = []
+
+            def runner(arguments, **kwargs):
+                _ = kwargs
+                commands.append(arguments)
+                if "-json" in arguments:
+                    return subprocess.CompletedProcess(
+                        arguments, 0,
+                        stdout=json.dumps([{"XMP-dc:Description": "Trip"}]),
+                        stderr="",
+                    )
+                return subprocess.CompletedProcess(arguments, 0, stdout="", stderr="")
+
+            service = ExifToolService(executable="exiftool.exe", runner=runner)
+            callbacks: list[tuple[Path, Path | None]] = []
+            result_path, backup = service.write_xmp_sidecar(
+                source,
+                {"XMP-dc:Description": "Trip"},
+                backup_callback=lambda target, previous: callbacks.append((target, previous)),
+            )
+
+            self.assertEqual(result_path, sidecar)
+            self.assertEqual(source.read_bytes(), b"raw sensor data")
+            self.assertEqual(backup, callbacks[0][1])
+            self.assertEqual(backup.read_text(encoding="utf-8"), "previous sidecar")
+            self.assertIn("-XMP-dc:Description=Trip", commands[0])
+            self.assertTrue(any("-json" in command for command in commands))
+
+    def test_xmp_sidecar_is_created_from_source_when_no_sidecar_exists(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "photo.jpg"
+            source.write_bytes(b"jpeg image data")
+            commands: list[list[str]] = []
+
+            def runner(arguments, **kwargs):
+                _ = kwargs
+                commands.append(arguments)
+                if "-o" in arguments:
+                    Path(arguments[arguments.index("-o") + 1]).write_text("<xmp/>", encoding="utf-8")
+                    return subprocess.CompletedProcess(arguments, 0, stdout="", stderr="")
+                if "-json" in arguments:
+                    return subprocess.CompletedProcess(
+                        arguments, 0,
+                        stdout=json.dumps([{"XMP-dc:Description": "Trip"}]),
+                        stderr="",
+                    )
+                return subprocess.CompletedProcess(arguments, 0, stdout="", stderr="")
+
+            service = ExifToolService(executable="exiftool.exe", runner=runner)
+            sidecar, backup = service.write_xmp_sidecar(
+                source, {"XMP-dc:Description": "Trip"}
+            )
+            self.assertTrue(sidecar.is_file())
+            self.assertIsNone(backup)
+            self.assertEqual(source.read_bytes(), b"jpeg image data")
+            self.assertIn("-tagsFromFile", commands[0])
 
     def test_reports_missing_exiftool(self) -> None:
         service = ExifToolService()

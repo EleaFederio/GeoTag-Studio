@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import csv
+import importlib.util
 import logging
+import os
+import shutil
 from datetime import datetime
 from pathlib import Path
 from typing import Callable
@@ -40,6 +43,7 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QPlainTextEdit,
     QPushButton,
+    QScrollArea,
     QSizePolicy,
     QSlider,
     QSpinBox,
@@ -52,6 +56,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+from PIL import Image
 
 from app.photo_manager import SUPPORTED_EXTENSIONS, PhotoManager, PhotoRecord
 from app.camera_profiles import (
@@ -68,7 +73,9 @@ from app.batch_processor import (
     BatchProcessor,
     BatchSummary,
     BatchWorker,
+    build_output_path_map,
 )
+from app.database import ProcessingHistory
 from app.gps_editor import GPSCoordinates, GpsEditor
 from app.ui.metadata_editor_dialog import MetadataEditorDialog
 from app.ui.metadata_inspector import MetadataInspector
@@ -76,6 +83,7 @@ from app.ui.map_panel import MapPanel
 from app.ui.photo_gallery import PhotoGallery
 from app.ui.batch_processing_panel import BatchProcessingPanel
 from app.ui.gpx_track_dialog import GPXTrackDialog
+from app.ui.processing_history_dialog import ProcessingHistoryDialog
 from app.services.geocoding_service import (
     GeocodedPlace,
     GeocodingError,
@@ -87,6 +95,13 @@ from app.services.metadata_service import (
     MetadataService,
     MetadataWriteResult,
 )
+from app.services.exiftool_service import ExifToolError, ExifToolService
+from app.post_capture import OverlayOptions
+from app.services.post_capture_export import ExportOptions, ExportOutcome, PostCaptureExportService
+from app.services.static_map_service import StaticMapService
+from app.ui.post_capture_editor import PostCaptureEditor
+from app.settings_service import check_directory, normalize_retention_days, validate_utc_offset
+from app.runtime_paths import apply_packaged_defaults, resource_path
 
 logger = logging.getLogger(__name__)
 
@@ -232,7 +247,7 @@ class _GpsBatchTask(QRunnable):
         self,
         kind: str,
         paths: list[Path],
-        operation: Callable[[Path], MetadataWriteResult],
+        operation: Callable[[Path], tuple[MetadataDocument, MetadataWriteResult]],
     ) -> None:
         super().__init__()
         self.kind = kind
@@ -241,7 +256,7 @@ class _GpsBatchTask(QRunnable):
         self.signals = _GpsBatchSignals()
 
     def run(self) -> None:
-        outcomes: list[tuple[Path, MetadataWriteResult | str]] = []
+        outcomes: list[tuple[Path, tuple[MetadataDocument, MetadataWriteResult] | str]] = []
         total = len(self.paths)
         for index, path in enumerate(self.paths, start=1):
             try:
@@ -281,6 +296,33 @@ class _DateTimePreviewTask(QRunnable):
         self.signals.completed.emit((self.correction, results))
 
 
+class _DependencyCheckSignals(QObject):
+    completed = Signal(str)
+
+
+class _DependencyCheckTask(QRunnable):
+    """Verify Python modules and ExifTool away from the GUI thread."""
+
+    def __init__(self, service: ExifToolService) -> None:
+        super().__init__()
+        self.service = service
+        self.signals = _DependencyCheckSignals()
+
+    def run(self) -> None:
+        modules = ("PySide6", "PySide6.QtWebEngineWidgets", "PySide6.QtWebChannel", "PIL", "sqlite3")
+        missing = [name for name in modules if importlib.util.find_spec(name) is None]
+        if missing:
+            self.signals.completed.emit("Missing Python modules: " + ", ".join(missing))
+            return
+        try:
+            version = self.service.version()
+            executable = self.service.executable
+        except (ExifToolError, OSError) as error:
+            self.signals.completed.emit(f"Python dependencies are available. ExifTool check failed: {error}")
+        else:
+            self.signals.completed.emit(f"Python dependencies are available. ExifTool {version} detected at {executable}.")
+
+
 class _DateTimeWriteTask(QRunnable):
     """Write and verify a prepared date correction independently per photo."""
 
@@ -305,8 +347,50 @@ class _DateTimeWriteTask(QRunnable):
         self.signals.completed.emit(("date/time correction", outcomes))
 
 
+class _PostCaptureExportSignals(QObject):
+    progress = Signal(int, int)
+    completed = Signal(object)
+
+
+class _PostCaptureExportTask(QRunnable):
+    """Render selected photo derivatives away from the UI thread."""
+
+    def __init__(self, photos: list[PhotoRecord], options: ExportOptions,
+                 overlay: OverlayOptions, names: dict[str, str],
+                 service: MetadataService, map_service: StaticMapService) -> None:
+        super().__init__()
+        self.photos, self.options, self.overlay = photos, options, overlay
+        self.names, self.service, self.map_service = names, service, map_service
+        self.signals = _PostCaptureExportSignals()
+
+    def run(self) -> None:
+        exporter = PostCaptureExportService(self.service)
+        logo = None
+        if self.overlay.show_logo and self.overlay.logo_path:
+            try:
+                with Image.open(self.overlay.logo_path) as image:
+                    logo = image.convert("RGBA").copy()
+            except (OSError, ValueError):
+                logger.warning("Could not load post-capture watermark: %s", self.overlay.logo_path)
+        outcomes: list[tuple[Path, ExportOutcome | str]] = []
+        total = len(self.photos)
+        for index, photo in enumerate(self.photos, start=1):
+            try:
+                result = exporter.export_one(
+                    photo.path, self.options, self.overlay,
+                    map_provider=self.map_service.render, logo=logo,
+                    output_name=self.names.get(str(photo.path)),
+                )
+                outcomes.append((photo.path, result))
+            except Exception as error:
+                logger.exception("Post-capture export failed for %s", photo.path)
+                outcomes.append((photo.path, str(error)))
+            self.signals.progress.emit(index, total)
+        self.signals.completed.emit(outcomes)
+
+
 class MainWindow(QMainWindow):
-    """Responsive photo workspace with nine navigable desktop sections."""
+    """Responsive photo workspace with navigable desktop sections."""
 
     navigation_changed = Signal(str)
 
@@ -347,6 +431,13 @@ class MainWindow(QMainWindow):
             QStyle.StandardPixmap.SP_BrowserReload,
         ),
         (
+            "post-capture",
+            "Post-Capture Editor",
+            "Post-capture editor",
+            "Create timestamped and location-aware image derivatives.",
+            QStyle.StandardPixmap.SP_DialogSaveButton,
+        ),
+        (
             "batch",
             "Batch Processing",
             "Batch processing",
@@ -382,23 +473,39 @@ class MainWindow(QMainWindow):
         self.setMinimumSize(1120, 700)
         self.resize(1440, 880)
         self._settings = QSettings("GeoTag Studio", "GeoTag Studio")
+        apply_packaged_defaults(self._settings)
+        configured_tool = str(self._settings.value("exiftool_path", "")).strip()
+        if configured_tool and Path(configured_tool).is_file():
+            os.environ["GEOTAG_STUDIO_EXIFTOOL"] = configured_tool
+        backup_value = str(self._settings.value("backup_directory", "")).strip()
+        backup_directory = Path(backup_value) if backup_value else self._default_backup_directory()
         self._navigation_buttons: dict[str, QPushButton] = {}
         self._page_indexes: dict[str, int] = {}
         self._workers: list[_PhotoImportWorker] = []
-        self._metadata_service = MetadataService()
+        self._dependency_check_task: _DependencyCheckTask | None = None
+        self._metadata_service = MetadataService(
+            backup_directory=backup_directory,
+            automatic_backup=self._settings.value("automatic_backup", True, type=bool),
+        )
+        self._processing_history = ProcessingHistory()
         self._metadata_cache: dict[str, MetadataDocument] = {}
         self._metadata_workers: list[_MetadataTask] = []
         self._metadata_busy_paths: set[str] = set()
         self._gps_batch_workers: list[_GpsBatchTask] = []
         self._date_time_workers: list[QRunnable] = []
         self._batch_worker: BatchWorker | None = None
-        self._batch_processor = BatchProcessor(self._metadata_service)
+        self._batch_processor = BatchProcessor(
+            self._metadata_service, self._processing_history
+        )
         self._batch_retry_jobs: list[BatchJob] = []
         self._batch_locked_paths: set[str] = set()
         self._batch_failed_count = 0
         self._batch_summary: BatchSummary | None = None
         self._gps_lookup_workers: list[_GpsLookupTask] = []
         self._gps_lookup_generation = 0
+        self._post_capture_import_pending = False
+        self._post_capture_pick_active = False
+        self._post_capture_export_task: _PostCaptureExportTask | None = None
         self._geocoding_service = NominatimService()
         self._active_metadata_dialog: MetadataEditorDialog | None = None
         self._inspected_path_key: str | None = None
@@ -410,12 +517,7 @@ class MainWindow(QMainWindow):
         self._update_library_views()
 
     def _load_stylesheet(self) -> None:
-        stylesheet_path = (
-            Path(__file__).resolve().parent.parent
-            / "resources"
-            / "styles"
-            / "app.qss"
-        )
+        stylesheet_path = resource_path("resources/styles/app.qss")
         self.setStyleSheet(stylesheet_path.read_text(encoding="utf-8"))
 
     def _build_layout(self) -> None:
@@ -549,6 +651,7 @@ class MainWindow(QMainWindow):
             "gps": self._create_gps_page,
             "metadata": self._create_metadata_page,
             "date-time": self._create_date_time_page,
+            "post-capture": self._create_post_capture_page,
             "batch": self._create_batch_page,
             "export": self._create_export_page,
             "cameras": self._create_camera_profiles_page,
@@ -664,8 +767,94 @@ class MainWindow(QMainWindow):
         self._gallery.request_import.connect(self._choose_import_source)
         self._gallery.files_dropped.connect(self._import_dropped_paths)
         self._gallery.selection_changed.connect(self._selection_changed)
+        self._gallery.post_capture_requested.connect(self._open_post_capture_selected)
         self._gallery.remove_requested.connect(self._remove_photos)
         return self._gallery
+
+    def _create_post_capture_page(self) -> QWidget:
+        self._post_capture_editor = PostCaptureEditor(self._metadata_service, self._settings)
+        self._post_capture_editor.open_photos_requested.connect(self._open_post_capture_files)
+        self._post_capture_editor.export_requested.connect(self._start_post_capture_export)
+        self._post_capture_editor.gps_pick_requested.connect(self._begin_post_capture_gps_pick)
+        self._post_capture_editor.address_lookup_requested.connect(self._post_capture_address_lookup)
+        self._post_capture_editor.set_map_source(
+            str(self._settings.value("map_source", "online")),
+            Path(str(self._settings.value("offline_map_path", "")))
+            if str(self._settings.value("offline_map_path", "")).strip() else None,
+        )
+        return self._post_capture_editor
+
+    def _open_post_capture_selected(self, photos: object) -> None:
+        selected = [photo for photo in photos if isinstance(photo, PhotoRecord)]
+        if not selected:
+            self._show_information("Select one or more photos in the library first.")
+            return
+        self._post_capture_import_pending = False
+        self._post_capture_editor.set_photos(selected)
+        self.navigate_to("post-capture")
+
+    def _open_post_capture_files(self, paths: object) -> None:
+        if isinstance(paths, (list, tuple)) and paths:
+            self._post_capture_import_pending = True
+            self._start_import([Path(path) for path in paths])
+
+    def _begin_post_capture_gps_pick(self) -> None:
+        self._post_capture_pick_active = True
+        self.navigate_to("gps")
+        self._status_label.setText("Click the map to choose the location shown on the photo overlay.")
+
+    def _post_capture_address_lookup(self, latitude: float, longitude: float) -> None:
+        try:
+            coordinates = GPSCoordinates(latitude, longitude)
+        except ValueError as error:
+            self._post_capture_editor.set_export_finished(str(error))
+            return
+        self._start_gps_lookup(
+            "post-capture-reverse", coordinates,
+            lambda point=coordinates: self._geocoding_service.reverse(point),
+        )
+
+    def _start_post_capture_export(self, photos_value: object, options: object,
+                                   overlay: object, names_value: object) -> None:
+        if self._post_capture_export_task is not None:
+            return
+        photos = [photo for photo in photos_value if isinstance(photo, PhotoRecord)]
+        if not isinstance(options, ExportOptions) or not isinstance(overlay, OverlayOptions) or not photos:
+            self._post_capture_editor.set_export_finished("Export request was invalid.")
+            return
+        names = names_value if isinstance(names_value, dict) else {}
+        mode = str(self._settings.value("map_source", "online"))
+        map_path_text = str(self._settings.value("offline_map_path", "")).strip()
+        map_service = StaticMapService.from_preference(mode, Path(map_path_text) if map_path_text else None)
+        worker = _PostCaptureExportTask(photos, options, overlay, names, self._metadata_service, map_service)
+        self._post_capture_export_task = worker
+        worker.signals.progress.connect(self._post_capture_export_progress)
+        worker.signals.completed.connect(lambda outcomes, task=worker: self._post_capture_export_completed(task, outcomes))
+        self._progress_bar.setRange(0, len(photos))
+        self._progress_bar.setValue(0)
+        self._progress_bar.setVisible(True)
+        QThreadPool.globalInstance().start(worker)
+
+    def _post_capture_export_progress(self, current: int, total: int) -> None:
+        self._progress_bar.setRange(0, total)
+        self._progress_bar.setValue(current)
+        self._status_label.setText(f"Rendering photo derivativesâ€¦ {current} of {total}")
+
+    def _post_capture_export_completed(self, worker: _PostCaptureExportTask, outcomes: object) -> None:
+        if self._post_capture_export_task is worker:
+            self._post_capture_export_task = None
+        self._progress_bar.setVisible(False)
+        results = list(outcomes) if isinstance(outcomes, (list, tuple)) else []
+        successes = [result for _, result in results if isinstance(result, ExportOutcome)]
+        failures = [(path, result) for path, result in results if isinstance(result, str)]
+        message = f"Exported {len(successes)} photo(s); {len(failures)} failed."
+        self._post_capture_editor.set_export_finished(message)
+        self._status_label.setText(message)
+        if failures:
+            detail = "\n".join(f"{path.name}: {error}" for path, error in failures[:12])
+            QMessageBox.warning(self, "Post-capture export", f"{message}\n\n{detail}")
+        else:
+            QMessageBox.information(self, "Post-capture export", message)
 
     def _create_gps_page(self) -> QWidget:
         page = QWidget()
@@ -686,6 +875,7 @@ class MainWindow(QMainWindow):
         )
         self._gps_editor.zoom_requested.connect(self._map_panel_zoom_to_selected)
         self._map_panel = MapPanel()
+        self._map_panel.source_changed.connect(self._map_source_changed)
         self._map_panel.coordinates_selected.connect(
             self._map_coordinates_selected
         )
@@ -818,6 +1008,8 @@ class MainWindow(QMainWindow):
         self._batch_panel.cancel_requested.connect(self._cancel_batch_processing)
         self._batch_panel.retry_requested.connect(self._retry_batch_processing)
         self._batch_panel.report_requested.connect(self._save_batch_error_report)
+        self._batch_panel.history_requested.connect(self._show_processing_history)
+        self._batch_panel.recovery_requested.connect(self._recover_interrupted_batch)
         self._batch_panel.output_browse_requested.connect(self._choose_batch_output)
         return self._batch_panel
 
@@ -1001,30 +1193,51 @@ class MainWindow(QMainWindow):
         self._camera_profile_combo.addItem(
             f"{profile.manufacturer} {profile.model} · Custom", profile
         )
+        self._default_camera_combo.addItem(
+            f"{profile.manufacturer} {profile.model} · Custom", profile.profile_id
+        )
         self._camera_profile_combo.setCurrentIndex(self._camera_profile_combo.count() - 1)
 
     def _create_settings_page(self) -> QWidget:
         page = QWidget()
-        layout = QVBoxLayout(page)
-        layout.setContentsMargins(0, 2, 0, 0)
+        page_layout = QVBoxLayout(page)
+        page_layout.setContentsMargins(0, 2, 0, 0)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        content = QWidget()
+        layout = QVBoxLayout(content)
+        layout.setContentsMargins(0, 0, 8, 0)
         layout.setSpacing(12)
         layout.addWidget(
             self._info_card(
-                "Make the workspace yours",
-                "Tune the thumbnail scale and decide whether photo removal needs "
-                "confirmation. Removing a photo from the library never deletes its file.",
+                "GeoTag Studio settings",
+                "Preferences are stored for this Windows user. Metadata defaults are "
+                "editor presets and are only written after you confirm a photo edit.",
             )
         )
 
-        appearance = QFrame()
-        appearance.setObjectName("pageCard")
-        appearance_layout = QVBoxLayout(appearance)
-        appearance_layout.setContentsMargins(21, 19, 21, 20)
-        appearance_layout.setSpacing(10)
-        appearance_title = QLabel("Photo thumbnails")
-        appearance_title.setObjectName("cardTitle")
-        appearance_hint = QLabel("Adjust the preview size in the photo gallery.")
-        appearance_hint.setObjectName("bodyText")
+        appearance = self._settings_card("General")
+        appearance_layout = appearance.layout()
+        form = QFormLayout()
+        self._theme_combo = QComboBox()
+        self._theme_combo.addItem("Dark", "dark")
+        self._theme_combo.addItem("Light", "light")
+        self._theme_combo.addItem("System", "system")
+        self._theme_combo.currentIndexChanged.connect(self._save_general_settings)
+        self._language_combo = QComboBox()
+        self._language_combo.addItem("English", "en")
+        self._language_combo.setToolTip("English is currently the only bundled interface language.")
+        self._language_combo.currentIndexChanged.connect(self._save_general_settings)
+        form.addRow("Theme", self._theme_combo)
+        form.addRow("Language", self._language_combo)
+        self._default_import_path = QLineEdit()
+        self._default_export_path = QLineEdit()
+        self._default_import_path.setPlaceholderText("Use the home folder when empty")
+        self._default_export_path.setPlaceholderText("Use the home folder when empty")
+        form.addRow("Default import directory", self._directory_setting_row(self._default_import_path, "import_directory"))
+        form.addRow("Default export directory", self._directory_setting_row(self._default_export_path, "export_directory"))
+        appearance_layout.addLayout(form)
         self._thumbnail_size_label = QLabel("170 px")
         self._thumbnail_size_label.setObjectName("settingValue")
         self._thumbnail_slider = QSlider(Qt.Orientation.Horizontal)
@@ -1033,19 +1246,103 @@ class MainWindow(QMainWindow):
         self._thumbnail_slider.setSingleStep(10)
         self._thumbnail_slider.setPageStep(20)
         self._thumbnail_slider.valueChanged.connect(self._set_thumbnail_size)
-        appearance_layout.addWidget(appearance_title)
-        appearance_layout.addWidget(appearance_hint)
+        appearance_layout.addWidget(QLabel("Gallery thumbnail size"))
         appearance_layout.addWidget(self._thumbnail_slider)
         appearance_layout.addWidget(self._thumbnail_size_label)
         layout.addWidget(appearance)
 
-        library = QFrame()
-        library.setObjectName("pageCard")
-        library_layout = QVBoxLayout(library)
-        library_layout.setContentsMargins(21, 18, 21, 18)
-        library_layout.setSpacing(10)
-        library_title = QLabel("Library behavior")
-        library_title.setObjectName("cardTitle")
+        metadata_card = self._settings_card("Metadata defaults")
+        metadata_form = QFormLayout()
+        self._default_copyright = QLineEdit()
+        self._default_photographer = QLineEdit()
+        self._default_description = QLineEdit()
+        self._default_timezone = QLineEdit()
+        self._default_timezone.setPlaceholderText("±HH:MM, e.g. +08:00")
+        for label, widget in (("Copyright", self._default_copyright), ("Photographer name", self._default_photographer), ("Image description", self._default_description), ("Default timezone offset", self._default_timezone)):
+            metadata_form.addRow(label, widget)
+            widget.editingFinished.connect(self._save_metadata_defaults)
+        metadata_card.layout().addLayout(metadata_form)
+        layout.addWidget(metadata_card)
+
+        map_card = self._settings_card("Map")
+        map_form = QFormLayout()
+        self._map_source_combo = QComboBox()
+        self._map_source_combo.addItem("Online · OpenStreetMap", "online")
+        self._map_source_combo.addItem("Offline · XYZ tile directory", "xyz")
+        self._map_source_combo.addItem("Offline · MBTiles file", "mbtiles")
+        self._map_source_combo.currentIndexChanged.connect(self._save_map_settings)
+        self._offline_map_path = QLineEdit()
+        map_form.addRow("Default map source", self._map_source_combo)
+        map_form.addRow("Offline map directory/file", self._directory_setting_row(self._offline_map_path, "offline_map_path", map_path=True))
+        self._map_zoom_spin = QSpinBox()
+        self._map_zoom_spin.setRange(1, 19)
+        self._map_zoom_spin.valueChanged.connect(self._save_map_settings)
+        map_form.addRow("Default map zoom", self._map_zoom_spin)
+        map_card.layout().addLayout(map_form)
+        layout.addWidget(map_card)
+
+        backup_card = self._settings_card("Backup")
+        backup_form = QFormLayout()
+        self._automatic_backup = QCheckBox("Retain a backup after successful edits")
+        self._automatic_backup.setToolTip(
+            "A temporary full-file snapshot is always used for rollback. In-place batch operations retain journal backups for interruption recovery."
+        )
+        self._automatic_backup.toggled.connect(self._save_backup_settings)
+        backup_form.addRow(self._automatic_backup)
+        self._backup_path = QLineEdit()
+        backup_form.addRow("Backup directory", self._directory_setting_row(self._backup_path, "backup_directory"))
+        self._backup_retention = QComboBox()
+        for label, data in (("Keep all", "all"), ("30 days", "30"), ("90 days", "90"), ("365 days", "365")):
+            self._backup_retention.addItem(label, data)
+        self._backup_retention.currentIndexChanged.connect(self._save_backup_settings)
+        backup_form.addRow("Retention policy", self._backup_retention)
+        backup_card.layout().addLayout(backup_form)
+        layout.addWidget(backup_card)
+
+        camera_card = self._settings_card("Camera")
+        camera_form = QFormLayout()
+        self._default_camera_combo = QComboBox()
+        self._default_camera_combo.addItem("No default profile", "")
+        for profile in builtin_profiles():
+            self._default_camera_combo.addItem(f"{profile.manufacturer} {profile.model}", profile.profile_id)
+        for profile in custom_profiles_from_json(str(self._settings.value("custom_camera_profiles", "[]"))):
+            self._default_camera_combo.addItem(f"{profile.manufacturer} {profile.model} · Custom", profile.profile_id)
+        self._default_camera_combo.currentIndexChanged.connect(self._set_default_camera_profile)
+        camera_form.addRow("Default camera profile", self._default_camera_combo)
+        manage_profiles = QPushButton("Manage custom camera profiles…")
+        manage_profiles.setObjectName("secondaryButton")
+        manage_profiles.clicked.connect(lambda: self.navigate_to("cameras"))
+        camera_form.addRow(manage_profiles)
+        camera_card.layout().addLayout(camera_form)
+        layout.addWidget(camera_card)
+
+        tools_card = self._settings_card("Tools and dependencies")
+        tools_form = QFormLayout()
+        self._exiftool_path = QLineEdit()
+        self._exiftool_path.setPlaceholderText("Use PATH or bundled ExifTool when empty")
+        self._exiftool_path.editingFinished.connect(self._save_exiftool_path)
+        executable_row = QWidget()
+        executable_layout = QHBoxLayout(executable_row)
+        executable_layout.setContentsMargins(0, 0, 0, 0)
+        executable_layout.addWidget(self._exiftool_path, 1)
+        browse_exiftool = QPushButton("Browse…")
+        browse_exiftool.setObjectName("secondaryButton")
+        browse_exiftool.clicked.connect(self._browse_exiftool)
+        executable_layout.addWidget(browse_exiftool)
+        tools_form.addRow("ExifTool executable", executable_row)
+        self._dependency_status = QLabel("Dependencies have not been checked.")
+        self._dependency_status.setObjectName("bodyText")
+        self._dependency_status.setWordWrap(True)
+        self._verify_dependencies_button = QPushButton("Verify dependencies and detect version")
+        self._verify_dependencies_button.setObjectName("secondaryButton")
+        self._verify_dependencies_button.clicked.connect(self._verify_dependencies)
+        tools_form.addRow(self._verify_dependencies_button)
+        tools_form.addRow("Status", self._dependency_status)
+        tools_card.layout().addLayout(tools_form)
+        layout.addWidget(tools_card)
+
+        library = self._settings_card("Library behavior")
+        library_layout = library.layout()
         self._confirm_removal_checkbox = QCheckBox(
             "Confirm before removing photos from the library"
         )
@@ -1053,11 +1350,181 @@ class MainWindow(QMainWindow):
         self._confirm_removal_checkbox.toggled.connect(
             lambda value: self._settings.setValue("confirm_removal", value)
         )
-        library_layout.addWidget(library_title)
         library_layout.addWidget(self._confirm_removal_checkbox)
         layout.addWidget(library)
         layout.addStretch(1)
+        scroll.setWidget(content)
+        page_layout.addWidget(scroll)
         return page
+
+    @staticmethod
+    def _settings_card(title: str) -> QFrame:
+        card = QFrame()
+        card.setObjectName("pageCard")
+        layout = QVBoxLayout(card)
+        layout.setContentsMargins(21, 18, 21, 18)
+        layout.setSpacing(10)
+        heading = QLabel(title)
+        heading.setObjectName("cardTitle")
+        layout.addWidget(heading)
+        return card
+
+    def _directory_setting_row(self, edit: QLineEdit, key: str, *, map_path: bool = False) -> QWidget:
+        row = QWidget()
+        layout = QHBoxLayout(row)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(edit, 1)
+        button = QPushButton("Browse…")
+        button.setObjectName("secondaryButton")
+        button.clicked.connect(lambda: self._browse_setting_path(edit, key, map_path=map_path))
+        layout.addWidget(button)
+        edit.editingFinished.connect(lambda: self._save_directory_setting(edit, key))
+        return row
+
+    def _browse_setting_path(self, edit: QLineEdit, key: str, *, map_path: bool = False) -> None:
+        start = edit.text().strip() or str(Path.home())
+        if map_path and self._map_source_combo.currentData() == "mbtiles":
+            value, _ = QFileDialog.getOpenFileName(self, "Select MBTiles map", start, "MBTiles (*.mbtiles *.mbt)")
+        else:
+            value = QFileDialog.getExistingDirectory(self, "Select directory", start)
+        if value:
+            edit.setText(value)
+            self._save_directory_setting(edit, key)
+
+    def _save_directory_setting(self, edit: QLineEdit, key: str) -> None:
+        value = edit.text().strip()
+        if value:
+            checked = check_directory(value)
+            if key == "offline_map_path" and self._map_source_combo.currentData() == "mbtiles":
+                if not Path(value).is_file():
+                    self._show_information("Choose an existing MBTiles database file.")
+                    return
+            elif not checked.valid:
+                self._show_information(checked.message)
+                return
+        self._settings.setValue(key, value)
+        if key == "backup_directory":
+            self._metadata_service.backup_directory = Path(value) if value else self._default_backup_directory()
+        if key == "offline_map_path":
+            self._save_map_settings()
+
+    @staticmethod
+    def _default_backup_directory() -> Path:
+        return Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "GeoTag Studio" / "backups"
+
+    def _save_general_settings(self, *_: object) -> None:
+        self._settings.setValue("theme", self._theme_combo.currentData())
+        self._settings.setValue("language", self._language_combo.currentData())
+        self._apply_theme(str(self._theme_combo.currentData()))
+
+    def _set_default_camera_profile(self, *_: object) -> None:
+        profile_id = self._default_camera_combo.currentData()
+        self._settings.setValue("default_camera_profile", profile_id)
+        profile = next((item for item in self._camera_profiles if item.profile_id == profile_id), None)
+        if profile is not None:
+            index = self._camera_profile_combo.findData(profile)
+            if index >= 0:
+                self._camera_profile_combo.setCurrentIndex(index)
+
+    def _apply_theme(self, theme: str) -> None:
+        if theme == "system":
+            self.setStyleSheet("")
+            return
+        stylesheet_path = resource_path("resources/styles/app.qss")
+        stylesheet = stylesheet_path.read_text(encoding="utf-8")
+        if theme == "light":
+            stylesheet += """
+QMainWindow, QWidget { background-color: #f2f5f9; color: #1d2938; }
+#sidebar, #workspace { background-color: #e9eef5; }
+#pageCard, #photoCard, #metadataCard { background-color: #ffffff; border-color: #d4dde8; }
+QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QDateTimeEdit, QPlainTextEdit, QTableWidget { background-color: #ffffff; color: #1d2938; border-color: #c8d2df; }
+QPushButton, QToolButton { background-color: #e5edf6; color: #1d2938; border-color: #c8d2df; }
+QLabel#bodyText, QLabel#cardTitle, QLabel#pageTitle, QLabel#pageDescription, QLabel#settingValue { color: #253448; }
+"""
+        self.setStyleSheet(stylesheet)
+
+    def _save_metadata_defaults(self) -> None:
+        offset = self._default_timezone.text().strip()
+        if offset:
+            try:
+                offset = validate_utc_offset(offset)
+            except ValueError as error:
+                self._show_information(str(error))
+                return
+            self._default_timezone.setText(offset)
+        for key, widget in (("default_copyright", self._default_copyright), ("default_photographer", self._default_photographer), ("default_description", self._default_description), ("default_timezone", self._default_timezone)):
+            self._settings.setValue(key, widget.text().strip())
+        if hasattr(self, "_batch_panel"):
+            self._batch_panel.copyright_input.setText(self._default_copyright.text())
+            self._batch_panel.description_input.setText(self._default_description.text())
+            if offset:
+                self._batch_panel.date_timezone_offset.setText(offset)
+                self._batch_panel.date_timezone_enabled.setChecked(True)
+
+    def _save_map_settings(self, *_: object) -> None:
+        mode = str(self._map_source_combo.currentData())
+        path = self._offline_map_path.text().strip()
+        self._settings.setValue("map_source", mode)
+        self._settings.setValue("offline_map_path", path)
+        self._settings.setValue("map_default_zoom", self._map_zoom_spin.value())
+        if hasattr(self, "_map_panel"):
+            try:
+                self._map_panel.configure_default_source(mode, Path(path) if path else None)
+                self._map_panel.set_default_zoom(self._map_zoom_spin.value())
+            except (OSError, ValueError, RuntimeError) as error:
+                self._dependency_status.setText(f"Map source was not applied: {error}")
+
+    def _save_backup_settings(self, *_: object) -> None:
+        self._settings.setValue("automatic_backup", self._automatic_backup.isChecked())
+        self._settings.setValue("backup_retention", self._backup_retention.currentData())
+        self._metadata_service.automatic_backup = self._automatic_backup.isChecked()
+        try:
+            retention = normalize_retention_days(self._backup_retention.currentData())
+            self._prune_backups_preserving_recovery(retention)
+        except OSError:
+            logger.warning("Backup retention cleanup failed", exc_info=True)
+
+    def _prune_backups_preserving_recovery(self, retention: int | None) -> None:
+        preserve: set[Path] = set()
+        interrupted = getattr(self._processing_history, "interrupted_entries", None)
+        if callable(interrupted):
+            for entry in interrupted():
+                backup = entry.get("backup_path")
+                if backup:
+                    preserve.add(Path(str(backup)))
+        self._metadata_service.prune_backups(retention, preserve=preserve)
+
+    def _save_exiftool_path(self) -> None:
+        value = self._exiftool_path.text().strip()
+        if value and not Path(value).is_file():
+            self._show_information("Select an existing ExifTool executable.")
+            return
+        if value:
+            os.environ["GEOTAG_STUDIO_EXIFTOOL"] = value
+        else:
+            os.environ.pop("GEOTAG_STUDIO_EXIFTOOL", None)
+        self._settings.setValue("exiftool_path", value)
+
+    def _browse_exiftool(self) -> None:
+        filename, _ = QFileDialog.getOpenFileName(self, "Select ExifTool", self._exiftool_path.text().strip() or str(Path.home()), "ExifTool (exiftool.exe);;All files (*)")
+        if filename:
+            self._exiftool_path.setText(filename)
+            self._save_exiftool_path()
+
+    def _verify_dependencies(self) -> None:
+        if self._dependency_check_task is not None:
+            return
+        task = _DependencyCheckTask(self._metadata_service.exiftool)
+        self._dependency_check_task = task
+        task.signals.completed.connect(self._dependency_check_completed)
+        self._verify_dependencies_button.setEnabled(False)
+        self._dependency_status.setText("Checking Python dependencies and ExifTool…")
+        QThreadPool.globalInstance().start(task)
+
+    def _dependency_check_completed(self, message: str) -> None:
+        self._dependency_status.setText(message)
+        self._dependency_check_task = None
+        self._verify_dependencies_button.setEnabled(True)
 
     def _create_shortcuts(self) -> None:
         self._add_shortcut(
@@ -1092,6 +1559,42 @@ class MainWindow(QMainWindow):
         self.addAction(action)
 
     def _restore_settings(self) -> None:
+        values = {
+            self._theme_combo: str(self._settings.value("theme", "dark")),
+            self._language_combo: str(self._settings.value("language", "en")),
+            self._map_source_combo: str(self._settings.value("map_source", "online")),
+        }
+        for combo, value in values.items():
+            index = combo.findData(value)
+            if index >= 0:
+                with QSignalBlocker(combo):
+                    combo.setCurrentIndex(index)
+        self._default_import_path.setText(str(self._settings.value("import_directory", "")))
+        self._default_export_path.setText(str(self._settings.value("export_directory", "")))
+        self._default_copyright.setText(str(self._settings.value("default_copyright", "")))
+        self._default_photographer.setText(str(self._settings.value("default_photographer", "")))
+        self._default_description.setText(str(self._settings.value("default_description", "")))
+        self._default_timezone.setText(str(self._settings.value("default_timezone", "")))
+        self._offline_map_path.setText(str(self._settings.value("offline_map_path", "")))
+        self._backup_path.setText(str(self._metadata_service.backup_directory))
+        self._exiftool_path.setText(str(self._settings.value("exiftool_path", "")))
+        with QSignalBlocker(self._map_zoom_spin):
+            self._map_zoom_spin.setValue(int(self._settings.value("map_default_zoom", 2)))
+        with QSignalBlocker(self._automatic_backup):
+            self._automatic_backup.setChecked(self._settings.value("automatic_backup", True, type=bool))
+        with QSignalBlocker(self._backup_retention):
+            retention_index = self._backup_retention.findData(str(self._settings.value("backup_retention", "all")))
+            self._backup_retention.setCurrentIndex(max(0, retention_index))
+        default_profile = str(self._settings.value("default_camera_profile", ""))
+        profile_index = self._default_camera_combo.findData(default_profile)
+        if profile_index >= 0:
+            self._default_camera_combo.setCurrentIndex(profile_index)
+        if hasattr(self, "_camera_profile_combo"):
+            camera_index = self._camera_profile_combo.findData(
+                next((profile for profile in self._camera_profiles if profile.profile_id == default_profile), None)
+            )
+            if camera_index >= 0:
+                self._camera_profile_combo.setCurrentIndex(camera_index)
         with QSignalBlocker(self._thumbnail_slider):
             self._thumbnail_slider.setValue(
                 int(self._settings.value("thumbnail_size", 170))
@@ -1100,6 +1603,59 @@ class MainWindow(QMainWindow):
             self._confirm_removal_checkbox.setChecked(
                 self._settings.value("confirm_removal", True, type=bool)
             )
+        self._metadata_service.automatic_backup = self._automatic_backup.isChecked()
+        self._batch_panel.copyright_input.setText(self._default_copyright.text())
+        self._batch_panel.description_input.setText(self._default_description.text())
+        self._apply_theme(str(self._theme_combo.currentData()))
+        if self._default_timezone.text().strip():
+            try:
+                normalized_timezone = validate_utc_offset(self._default_timezone.text())
+                self._date_timezone_offset.setText(normalized_timezone)
+                self._date_timezone_enabled.setChecked(True)
+                self._batch_panel.date_timezone_offset.setText(normalized_timezone)
+                self._batch_panel.date_timezone_enabled.setChecked(True)
+            except ValueError:
+                self._status_label.setText("Saved default timezone is invalid; update it in Settings.")
+        warnings = []
+        for label, edit in (("import", self._default_import_path), ("export", self._default_export_path)):
+            if edit.text().strip() and not check_directory(edit.text()).valid:
+                warnings.append(f"{label} directory is unavailable")
+        backup_path = self._metadata_service.backup_directory
+        if backup_path.exists() and not backup_path.is_dir():
+            warnings.append("backup path is not a directory")
+        elif not backup_path.exists() and not backup_path.parent.is_dir():
+            warnings.append("backup directory parent is unavailable")
+        tool_path = self._exiftool_path.text().strip()
+        if tool_path and not Path(tool_path).is_file():
+            warnings.append("configured ExifTool path is unavailable")
+        try:
+            self._map_panel.configure_default_source(
+                str(self._map_source_combo.currentData()),
+                Path(self._offline_map_path.text()) if self._offline_map_path.text().strip() else None,
+            )
+            self._map_panel.set_default_zoom(self._map_zoom_spin.value())
+        except (OSError, ValueError, RuntimeError) as error:
+            warnings.append(f"saved map source unavailable ({error})")
+            with QSignalBlocker(self._map_source_combo):
+                self._map_source_combo.setCurrentIndex(self._map_source_combo.findData("online"))
+            self._map_panel.configure_default_source("online")
+        try:
+            days = normalize_retention_days(self._backup_retention.currentData())
+            self._prune_backups_preserving_recovery(days)
+        except (OSError, ValueError):
+            warnings.append("backup retention cleanup could not be completed")
+        if warnings:
+            self._status_label.setText("Settings check: " + "; ".join(warnings))
+        self._verify_dependencies()
+
+    def _map_source_changed(self, mode: str, path: str) -> None:
+        index = self._map_source_combo.findData(mode)
+        if index >= 0:
+            with QSignalBlocker(self._map_source_combo):
+                self._map_source_combo.setCurrentIndex(index)
+        self._offline_map_path.setText(path)
+        self._settings.setValue("map_source", mode)
+        self._settings.setValue("offline_map_path", path)
 
     def _build_and_show_page(self, page_id: str) -> None:
         self._page_stack.setCurrentIndex(self._page_indexes[page_id])
@@ -1141,18 +1697,20 @@ class MainWindow(QMainWindow):
         )
 
     def _import_photo_files(self) -> None:
+        initial = self._default_import_path.text().strip() or str(Path.home())
         files, _ = QFileDialog.getOpenFileNames(
             self,
             "Add photos to GeoTag Studio",
-            "",
-            "Supported photos (*.jpg *.jpeg *.arw *.tif *.tiff *.png);;All files (*)",
+            initial,
+            "Supported photos (" + " ".join(f"*{extension}" for extension in sorted(SUPPORTED_EXTENSIONS)) + ");;All files (*)",
         )
         if files:
             self._start_import([Path(path) for path in files])
 
     def _import_photo_folder(self) -> None:
+        initial = self._default_import_path.text().strip() or str(Path.home())
         folder = QFileDialog.getExistingDirectory(
-            self, "Add a photo folder to GeoTag Studio"
+            self, "Add a photo folder to GeoTag Studio", initial
         )
         if folder:
             self._start_import([Path(folder)])
@@ -1207,6 +1765,13 @@ class MainWindow(QMainWindow):
         if worker.errors:
             status += f" · {len(worker.errors)} warning(s): {worker.errors[0]}"
         self._status_label.setText(status)
+        if self._post_capture_import_pending:
+            self._post_capture_import_pending = False
+            if records:
+                selected = [photo for photo in records if self._photo_for_path(photo.path) is not None]
+                self._post_capture_editor.set_photos(selected or records)
+                self.navigate_to("post-capture")
+                return
         self.navigate_to("library")
 
     def _import_failed(self, message: str) -> None:
@@ -1302,11 +1867,24 @@ class MainWindow(QMainWindow):
             return
 
         dialog = MetadataEditorDialog(metadata, self._metadata_service, self)
+        dialog.set_defaults(
+            {
+                "artist": self._default_photographer.text().strip(),
+                "copyright": self._default_copyright.text().strip(),
+                "image_description": self._default_description.text().strip(),
+                "offset_time_original": self._default_timezone.text().strip(),
+                "offset_time_digitized": self._default_timezone.text().strip(),
+                "offset_time": self._default_timezone.text().strip(),
+            }
+        )
         self._active_metadata_dialog = dialog
         dialog.restore_requested.connect(
             lambda selected=photo, editor=dialog: self._restore_metadata_backup(
                 selected, editor
             )
+        )
+        dialog.pick_gps_requested.connect(
+            lambda editor=dialog: self._pick_metadata_gps(editor)
         )
         try:
             if dialog.exec() != QDialog.DialogCode.Accepted:
@@ -1320,6 +1898,16 @@ class MainWindow(QMainWindow):
             if not prepared.tag_updates:
                 self._status_label.setText("No metadata values were changed.")
                 return
+            answer = QMessageBox.question(
+                self,
+                "Overwrite original photo metadata?",
+                f"Save the explicitly edited metadata fields to the original file {photo.path.name}?\n\n"
+                "A full backup will be created first. JPEG image data is not recompressed.",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+                QMessageBox.StandardButton.Cancel,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
             self._status_label.setText("Backing up and verifying metadata changes…")
             self._start_metadata_task(
                 photo.path,
@@ -1330,6 +1918,63 @@ class MainWindow(QMainWindow):
             )
         finally:
             self._active_metadata_dialog = None
+
+    def _pick_metadata_gps(self, editor: MetadataEditorDialog) -> None:
+        """Use the existing interactive map to fill the editor's proposed GPS fields."""
+        picker = QDialog(editor)
+        picker.setWindowTitle("Pick photo location")
+        picker.resize(900, 650)
+        layout = QVBoxLayout(picker)
+        instruction = QLabel(
+            "Click the map to set latitude and longitude. This only updates the metadata editor fields."
+        )
+        instruction.setWordWrap(True)
+        instruction.setObjectName("bodyText")
+        layout.addWidget(instruction)
+        map_panel = MapPanel(picker)
+        layout.addWidget(map_panel, 1)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
+        buttons.rejected.connect(picker.reject)
+        layout.addWidget(buttons)
+
+        mode = str(self._settings.value("map_source", "online"))
+        map_path_text = str(self._settings.value("offline_map_path", "")).strip()
+        try:
+            map_panel.configure_default_source(
+                mode, Path(map_path_text) if map_path_text else None
+            )
+        except (OSError, ValueError, RuntimeError) as error:
+            instruction.setText(
+                f"Saved offline map is unavailable ({error}). Using OpenStreetMap. Click the map to choose coordinates."
+            )
+            map_panel.configure_default_source("online")
+        selected = self._gallery.selected_photos if hasattr(self, "_gallery") else []
+        map_panel.set_photos(self._gallery.photos if hasattr(self, "_gallery") else [], selected)
+        initial_location: GPSCoordinates | None = None
+        try:
+            values = editor.changes()
+            if values.get("gps_latitude") and values.get("gps_longitude"):
+                initial_location = GPSCoordinates(
+                    float(values["gps_latitude"]), float(values["gps_longitude"])
+                )
+        except (ValueError, TypeError):
+            pass
+        if initial_location is not None:
+            def center_existing_location(
+                coordinates: GPSCoordinates = initial_location,
+            ) -> None:
+                map_panel.set_edited_location(coordinates, zoom=True)
+
+            map_panel.map_ready.connect(center_existing_location)
+            if map_panel._ready:
+                center_existing_location()
+
+        def apply_location(latitude: float, longitude: float) -> None:
+            editor.set_gps_coordinates(latitude, longitude)
+            picker.accept()
+
+        map_panel.coordinates_selected.connect(apply_location)
+        picker.exec()
 
     def _restore_metadata_backup(
         self, photo: PhotoRecord, dialog: MetadataEditorDialog
@@ -1363,7 +2008,7 @@ class MainWindow(QMainWindow):
         self, path: Path, kind: str, operation: Callable[[], object]
     ) -> None:
         worker = _MetadataTask(path, kind, operation)
-        if kind in {"write", "restore"}:
+        if kind in {"write", "restore", "restore-history"}:
             self._metadata_busy_paths.add(self._metadata_key(path))
         self._metadata_workers.append(worker)
         worker.signals.completed.connect(
@@ -1379,10 +2024,30 @@ class MainWindow(QMainWindow):
             self._metadata_workers.remove(worker)
         self._metadata_busy_paths.discard(self._metadata_key(worker.path))
         photo = self._photo_for_path(worker.path)
+        if worker.kind == "recovery" and isinstance(result, list):
+            self._metadata_cache.clear()
+            self._inspected_path_key = None
+            self._update_library_views()
+            self._status_label.setText(f"Recovery check finished · {len(result)} file operation(s) reviewed")
+            QMessageBox.information(self, "Recovery finished", "\n".join(str(item) for item in result[:20]))
+            return
+        if worker.kind == "restore-history" and isinstance(result, MetadataDocument):
+            self._accept_metadata(photo, result, set(result.values))
+            self._status_label.setText(f"Restored {result.path.name} from its recorded edit-history backup")
+            return
         if worker.kind == "load" and isinstance(result, MetadataDocument):
             self._accept_metadata(photo, result)
             return
         if worker.kind == "write" and isinstance(result, MetadataWriteResult):
+            original = self._metadata_cache.get(self._metadata_key(result.document.path))
+            if original is not None:
+                try:
+                    self._processing_history.record_completed_edit(
+                        result.document.path, "Metadata editor", result.backup_path,
+                        original.values, result.document.values,
+                    )
+                except Exception:
+                    logger.exception("Could not record metadata edit history")
             self._accept_metadata(
                 photo,
                 result.document,
@@ -1449,6 +2114,10 @@ class MainWindow(QMainWindow):
                     f"Could not load metadata: {message}"
                 )
                 self._status_label.setText(f"Metadata read failed: {message}")
+            return
+        if worker.kind == "recovery":
+            self._status_label.setText(f"Recovery failed: {message}")
+            QMessageBox.critical(self, "Recovery failed", message)
             return
         if worker.kind == "gps-copy":
             self._gps_editor.set_location_status(
@@ -1683,6 +2352,15 @@ class MainWindow(QMainWindow):
                 if isinstance(path, Path):
                     failures.append(f"{path.name}: {outcome}")
                 continue
+            original = next((document for item_path, document, _changes in entries if item_path == path), None)
+            if original is not None:
+                try:
+                    self._processing_history.record_completed_edit(
+                        path, "Date/time correction", outcome.backup_path,
+                        original.values, outcome.document.values,
+                    )
+                except Exception:
+                    logger.exception("Could not record date/time edit history")
             successes += 1
             self._metadata_cache[self._metadata_key(path)] = outcome.document
             photo = self._photo_for_path(path)
@@ -1708,8 +2386,9 @@ class MainWindow(QMainWindow):
         self._update_date_action()
 
     def _choose_batch_output(self) -> None:
+        initial = self._default_export_path.text().strip() or str(Path.home())
         directory = QFileDialog.getExistingDirectory(
-            self, "Choose batch output directory", str(Path.home())
+            self, "Choose batch output directory", initial
         )
         if directory:
             self._batch_panel.set_output_directory(Path(directory))
@@ -1784,18 +2463,12 @@ class MainWindow(QMainWindow):
             copy_from = Path(str(source))
 
         jobs: list[BatchJob] = []
-        used_targets: set[str] = set()
+        output_paths = (
+            build_output_path_map([photo.path for photo in photos], output_root)
+            if output_root is not None else {}
+        )
         for index, photo in enumerate(photos, start=1):
-            output_path = None
-            if output_root is not None:
-                candidate = output_root / f"{index:04d}_{photo.path.name}"
-                while (
-                    str(candidate.resolve()).casefold() in used_targets
-                    or candidate.exists()
-                ):
-                    candidate = candidate.with_name(f"{index:04d}_{candidate.name}")
-                used_targets.add(str(candidate.resolve()).casefold())
-                output_path = candidate
+            output_path = output_paths.get(photo.path)
             jobs.append(
                 BatchJob(
                     source_path=photo.path,
@@ -1874,6 +2547,7 @@ class MainWindow(QMainWindow):
         self._batch_failed_count = 0
         if clear_log:
             self._batch_panel.log.clear()
+            self._batch_panel.set_report_available(False)
         self._batch_panel.set_progress(0, len(jobs), 0)
         self._batch_panel.set_retry_available(False)
         worker = BatchWorker(self._batch_processor, jobs)
@@ -1917,6 +2591,7 @@ class MainWindow(QMainWindow):
             self._status_label.setText("Batch processing returned an invalid result.")
             return
         self._batch_summary = value
+        self._batch_panel.set_report_available(True)
         retry_jobs = [item.job for item in value.failed_results] + list(value.pending_jobs)
         self._batch_retry_jobs = retry_jobs
         self._batch_panel.set_progress(
@@ -1971,7 +2646,7 @@ class MainWindow(QMainWindow):
         if summary is None:
             return
         filename, _ = QFileDialog.getSaveFileName(
-            self, "Save batch error report", str(Path.home() / "geotag-batch-report.csv"),
+            self, "Save processing report", str(Path.home() / "geotag-processing-report.csv"),
             "CSV files (*.csv)",
         )
         if not filename:
@@ -1982,20 +2657,87 @@ class MainWindow(QMainWindow):
         try:
             with destination.open("w", newline="", encoding="utf-8-sig") as stream:
                 writer = csv.writer(stream)
-                writer.writerow(("status", "source", "target", "message"))
+                writer.writerow(("status", "source", "target", "message", "modified_fields", "backup", "sidecar"))
                 for item in summary.results:
                     writer.writerow((
                         "success" if item.success else "failed",
                         str(item.job.source_path),
                         str(item.job.target_path),
                         item.message,
+                        ", ".join(item.write_result.modified_fields) if item.write_result else ", ".join(item.sidecar_modified_fields or tuple(item.job.changes.keys())),
+                        str(item.write_result.backup_path) if item.write_result and item.write_result.backup_path else str(item.sidecar_backup_path) if item.sidecar_backup_path else "",
+                        str(item.sidecar_path) if item.sidecar_path else "",
                     ))
                 for job in summary.pending_jobs:
-                    writer.writerow(("not started", str(job.source_path), str(job.target_path), "Cancelled before processing"))
+                    writer.writerow(("not started", str(job.source_path), str(job.target_path), "Cancelled before processing", "", "", ""))
         except OSError as error:
             QMessageBox.critical(self, "Report export failed", str(error))
             return
-        self._batch_panel.add_log(f"Error report saved · {destination}")
+        self._batch_panel.add_log(f"Processing report saved · {destination}")
+
+    def _show_processing_history(self) -> None:
+        dialog = ProcessingHistoryDialog(self._processing_history.entries(), self)
+        dialog.restore_requested.connect(self._restore_history_entry)
+        dialog.exec()
+
+    def _restore_history_entry(self, entry: object) -> None:
+        if not isinstance(entry, dict):
+            return
+        target = Path(str(entry.get("target_path", "")))
+        if self._metadata_key(target) in self._metadata_busy_paths:
+            self._show_information("Finish the current metadata operation before restoring this history entry.")
+            return
+        backup_text = str(entry.get("backup_path", ""))
+        if target.suffix.casefold() == ".xmp":
+            try:
+                backup = Path(backup_text) if backup_text else None
+                if backup and backup.is_file():
+                    temporary = target.with_name(f".{target.name}.restore")
+                    shutil.copy2(backup, temporary)
+                    os.replace(temporary, target)
+                elif target.is_file():
+                    target.unlink()
+                else:
+                    self._show_information("The sidecar and its backup are no longer available.")
+                    return
+            except OSError as error:
+                QMessageBox.critical(self, "Sidecar restore failed", str(error))
+                return
+            self._status_label.setText(f"Restored sidecar history entry for {target.name}")
+            return
+        if not target.is_file() or not backup_text:
+            self._show_information("The selected history entry has no available backup.")
+            return
+        self._start_metadata_task(
+            target,
+            "restore-history",
+            lambda path=target, backup=Path(backup_text): self._metadata_service.restore(path, backup),
+        )
+
+    def _recover_interrupted_batch(self) -> None:
+        if self._batch_worker is not None or self._metadata_busy_paths:
+            self._show_information("Wait for current metadata operations to finish before recovery.")
+            return
+        entries = self._processing_history.interrupted_entries()
+        if not entries:
+            self._show_information("There are no interrupted batch edits to recover.")
+            return
+        running = sum(entry.get("status") == "running" for entry in entries)
+        answer = QMessageBox.question(
+            self,
+            "Recover interrupted edits?",
+            f"Found {len(entries)} unfinished file operation(s), including {running} that may have been writing.\n\n"
+            "Recorded backups will be restored. Entries without a backup will be left untouched and marked for review.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Cancel,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        self._start_metadata_task(
+            Path.home(),
+            "recovery",
+            lambda: self._processing_history.recover_interrupted(self._metadata_service),
+        )
 
     def _export_metadata(self) -> None:
         if not self._gallery.photos:
@@ -2004,7 +2746,7 @@ class MainWindow(QMainWindow):
         filename, _ = QFileDialog.getSaveFileName(
             self,
             "Export photo metadata",
-            str(Path.home() / "geotag-studio-metadata.csv"),
+            str((Path(self._default_export_path.text()) if self._default_export_path.text().strip() else Path.home()) / "geotag-studio-metadata.csv"),
             "CSV files (*.csv)",
         )
         if not filename:
@@ -2096,6 +2838,12 @@ class MainWindow(QMainWindow):
         self._map_panel.set_edited_location(coordinates)
 
     def _map_coordinates_selected(self, latitude: float, longitude: float) -> None:
+        if self._post_capture_pick_active:
+            self._post_capture_pick_active = False
+            self._post_capture_editor.set_manual_coordinates(latitude, longitude)
+            self.navigate_to("post-capture")
+            self._status_label.setText("Overlay location updated; source photo metadata was not changed.")
+            return
         current = self._gps_editor.coordinates
         altitude = current.altitude if current is not None else None
         try:
@@ -2200,6 +2948,15 @@ class MainWindow(QMainWindow):
             self._gps_lookup_workers.remove(worker)
         if worker.generation != self._gps_lookup_generation:
             return
+        if worker.kind == "post-capture-reverse":
+            if worker.context != self._post_capture_editor.current_coordinates:
+                return
+            if isinstance(result, str):
+                self._post_capture_editor.set_address(result)
+                self._post_capture_editor.set_export_finished("Address added to the overlay.")
+                return
+            self._post_capture_editor.set_export_finished("The address lookup returned no address.")
+            return
         if worker.context != self._gps_editor.coordinates:
             self._gps_editor.set_location_status(
                 "Coordinates changed before the lookup finished; result discarded.",
@@ -2230,6 +2987,10 @@ class MainWindow(QMainWindow):
             self._gps_lookup_workers.remove(worker)
         if worker.generation != self._gps_lookup_generation:
             return
+        if worker.kind == "post-capture-reverse":
+            if worker.context == self._post_capture_editor.current_coordinates:
+                self._post_capture_editor.set_export_finished(f"Address lookup failed: {message}")
+            return
         if worker.context != self._gps_editor.coordinates:
             return
         self._gps_editor.set_location_status(message, is_error=True)
@@ -2255,6 +3016,15 @@ class MainWindow(QMainWindow):
         if not photos:
             self._show_information("Select one or more target photos first.")
             return
+        answer = QMessageBox.question(
+            self,
+            "Overwrite original photo metadata?",
+            f"Save GPS coordinates to {len(photos)} original photo(s)? Each file will be backed up and verified.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Cancel,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
         self._start_gps_batch(
             "apply GPS",
             photos,
@@ -2265,13 +3035,10 @@ class MainWindow(QMainWindow):
         self,
         path: Path,
         coordinates: GPSCoordinates,
-    ) -> MetadataWriteResult:
+    ) -> tuple[MetadataDocument, MetadataWriteResult]:
         original = self._metadata_service.load(path)
-        return self._metadata_service.write(
-            path,
-            original,
-            coordinates.to_metadata_changes(),
-        )
+        result = self._metadata_service.write(path, original, coordinates.to_metadata_changes())
+        return original, result
 
     def _remove_gps_coordinates(self) -> None:
         photos = self._gallery.selected_photos
@@ -2294,9 +3061,9 @@ class MainWindow(QMainWindow):
             self._remove_gps_from_path,
         )
 
-    def _remove_gps_from_path(self, path: Path) -> MetadataWriteResult:
+    def _remove_gps_from_path(self, path: Path) -> tuple[MetadataDocument, MetadataWriteResult]:
         original = self._metadata_service.load(path)
-        return self._metadata_service.remove_gps(path, original)
+        return original, self._metadata_service.remove_gps(path, original)
 
     def _start_gps_batch(
         self,
@@ -2374,18 +3141,26 @@ class MainWindow(QMainWindow):
             path, outcome = item
             if not isinstance(path, Path):
                 continue
-            if not isinstance(outcome, MetadataWriteResult):
+            if not isinstance(outcome, tuple) or len(outcome) != 2 or not isinstance(outcome[0], MetadataDocument) or not isinstance(outcome[1], MetadataWriteResult):
                 failures.append((path, str(outcome)))
                 continue
+            original, metadata_result = outcome
+            try:
+                self._processing_history.record_completed_edit(
+                    path, worker.kind, metadata_result.backup_path,
+                    original.values, metadata_result.document.values,
+                )
+            except Exception:
+                logger.exception("Could not record GPS edit history")
             successful += 1
-            metadata = outcome.document
+            metadata = metadata_result.document
             self._metadata_cache[self._metadata_key(path)] = metadata
             photo = self._photo_for_path(path)
             if photo is not None:
                 self._sync_photo_summary(
                     photo,
                     metadata,
-                    set(outcome.modified_fields),
+                    set(metadata_result.modified_fields),
                 )
             selected = self._gallery.selected_photos
             if len(selected) == 1 and self._metadata_key(selected[0].path) == self._metadata_key(path):

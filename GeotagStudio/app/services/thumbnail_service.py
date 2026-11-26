@@ -8,6 +8,7 @@ from pathlib import Path
 
 from PIL import Image, ImageOps
 
+from app.photo_formats import RAW_EXTENSIONS
 from app.services.exiftool_service import (
     ExifToolError,
     ExifToolService,
@@ -36,7 +37,7 @@ class ThumbnailService:
                 image = ImageOps.exif_transpose(image)
                 return self._encode_thumbnail(image)
         except (OSError, ValueError, SyntaxError) as error:
-            if path.suffix.lower() != ".arw":
+            if path.suffix.lower() not in RAW_EXTENSIONS:
                 logger.warning("Could not decode image preview for %s: %s", path, error)
                 return None
 
@@ -44,9 +45,9 @@ class ThumbnailService:
             preview = self._exiftool.extract_embedded_preview(path)
         except ExifToolError as error:
             if isinstance(error, ExifToolUnavailableError):
-                logger.debug("ExifTool is unavailable for ARW preview %s", path)
+                logger.debug("ExifTool is unavailable for RAW preview %s", path)
             else:
-                logger.warning("Could not extract an ARW preview for %s: %s", path, error)
+                logger.warning("Could not extract a RAW preview for %s: %s", path, error)
             return None
         if not preview:
             return None

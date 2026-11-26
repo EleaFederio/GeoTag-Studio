@@ -34,6 +34,7 @@
       let gpxLayer = L.layerGroup().addTo(map);
       let editMarker = null;
       let bridge = null;
+      let defaultZoom = 2;
 
       function escapeHTML(value) {
         const element = document.createElement("span");
@@ -157,6 +158,10 @@
         },
         setTileSource(mode, template, localAttribution, maxZoom) {
           installTileLayer(mode, template, localAttribution, maxZoom);
+        },
+        setDefaultZoom(zoom) {
+          defaultZoom = Math.max(1, Math.min(Number(zoom) || 2, 19));
+          if (markers.size === 0) map.setZoom(defaultZoom);
         }
       };
 

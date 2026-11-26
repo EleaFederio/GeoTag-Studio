@@ -1,0 +1,10 @@
+{
+  "theme": "dark",
+  "language": "en",
+  "map_source": "online",
+  "map_default_zoom": 2,
+  "automatic_backup": true,
+  "backup_retention": "all",
+  "confirm_removal": true,
+  "thumbnail_size": 170
+}

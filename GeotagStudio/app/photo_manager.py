@@ -10,6 +10,7 @@ from typing import Any, Callable, Mapping
 
 from PIL import ExifTags, Image
 
+from app.photo_formats import RAW_EXTENSIONS, SUPPORTED_EXTENSIONS
 from app.services.exiftool_service import (
     ExifToolError,
     ExifToolService,
@@ -19,7 +20,6 @@ from app.services.thumbnail_service import ThumbnailService
 
 logger = logging.getLogger(__name__)
 
-SUPPORTED_EXTENSIONS = frozenset({".jpg", ".jpeg", ".arw", ".tif", ".tiff", ".png"})
 GPS_TAGS = ExifTags.GPSTAGS
 IMAGE_TAGS = ExifTags.TAGS
 EXIF_IFD = getattr(ExifTags, "IFD", None)
@@ -403,12 +403,15 @@ class PhotoManager:
                 if progress_callback is not None:
                     progress_callback(total + index, progress_total)
                 continue
-            is_raw = path.suffix.lower() == ".arw"
-            if not is_raw and (
+            is_raw = path.suffix.lower() in RAW_EXTENSIONS
+            invalid_image = (
                 photo.width is None
                 or photo.height is None
-                or photo.thumbnail_data is None
-            ):
+                or photo.width <= 0
+                or photo.height <= 0
+                or (not is_raw and photo.thumbnail_data is None)
+            )
+            if invalid_image:
                 logger.warning("Skipping invalid or unreadable image %s", path)
                 result.warnings.append(f"Invalid or unreadable image: {path.name}")
             else:

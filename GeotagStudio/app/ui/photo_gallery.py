@@ -31,6 +31,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from app.photo_formats import RAW_EXTENSIONS
 from app.photo_manager import SUPPORTED_EXTENSIONS, PhotoRecord
 
 _PHOTO_PATH_ROLE = int(Qt.ItemDataRole.UserRole)
@@ -188,7 +189,7 @@ class PhotoCard(QFrame):
                     )
                 )
                 return
-        if path.suffix.lower() != ".arw":
+        if path.suffix.lower() not in RAW_EXTENSIONS:
             reader = QImageReader(str(path))
             reader.setAutoTransform(True)
             original_size = reader.size()
@@ -248,6 +249,7 @@ class PhotoGallery(QWidget):
     remove_requested = Signal(object)
     request_import = Signal()
     files_dropped = Signal(object)
+    post_capture_requested = Signal(object)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -306,6 +308,13 @@ class PhotoGallery(QWidget):
         self._clear_selection_button.setObjectName("subtleButton")
         self._clear_selection_button.clicked.connect(self.clear_selection)
         toolbar.addWidget(self._clear_selection_button)
+        self._post_capture_button = QPushButton("Post-Capture Editor")
+        self._post_capture_button.setObjectName("secondaryButton")
+        self._post_capture_button.setToolTip("Create a timestamped photo derivative")
+        self._post_capture_button.clicked.connect(
+            lambda: self.post_capture_requested.emit(self.selected_photos)
+        )
+        toolbar.addWidget(self._post_capture_button)
         self._remove_button = QPushButton("Remove selected")
         self._remove_button.setObjectName("dangerButton")
         self._remove_button.setToolTip("Remove the selected photos from this library")
@@ -350,7 +359,7 @@ class PhotoGallery(QWidget):
         empty_heading.setObjectName("emptyStateTitle")
         empty_heading.setAlignment(Qt.AlignmentFlag.AlignCenter)
         empty_description = QLabel(
-            "Add JPG, JPEG, ARW, TIFF or PNG photos. Your original files remain untouched."
+            "Add JPG, JPEG, ARW, DNG, TIFF or PNG photos. Your original files remain untouched."
         )
         empty_description.setObjectName("emptyStateDescription")
         empty_description.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -554,6 +563,7 @@ class PhotoGallery(QWidget):
         selected_count = len(selected_keys)
         self._remove_button.setEnabled(selected_count > 0)
         self._clear_selection_button.setEnabled(selected_count > 0)
+        self._post_capture_button.setEnabled(selected_count > 0)
         self.selection_changed.emit(self.selected_photos)
 
     def _apply_filter(self, index: int = -1) -> None:
