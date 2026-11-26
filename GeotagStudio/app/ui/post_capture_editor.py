@@ -232,6 +232,16 @@ class PostCaptureEditor(QWidget):
         save_template.setObjectName("secondaryButton")
         save_template.clicked.connect(self._save_template)
         layout.addWidget(save_template)
+        self.edit_template_button = QPushButton("Edit selected template…")
+        self.edit_template_button.setObjectName("secondaryButton")
+        self.edit_template_button.setEnabled(False)
+        self.edit_template_button.clicked.connect(self._edit_template)
+        layout.addWidget(self.edit_template_button)
+        self.delete_template_button = QPushButton("Delete selected template…")
+        self.delete_template_button.setObjectName("secondaryButton")
+        self.delete_template_button.setEnabled(False)
+        self.delete_template_button.clicked.connect(self._delete_template)
+        layout.addWidget(self.delete_template_button)
 
         layout.addWidget(self._section_heading("OVERLAY CONTENT"))
         self._content_checks: dict[str, QCheckBox] = {}
@@ -443,6 +453,9 @@ class PostCaptureEditor(QWidget):
 
     def _apply_selected_template(self, *_: object) -> None:
         template_id = str(self.template_combo.currentData() or "custom")
+        is_custom = template_id.startswith("custom:")
+        self.edit_template_button.setEnabled(is_custom)
+        self.delete_template_button.setEnabled(is_custom)
         if template_id.startswith("custom:"):
             name = template_id.split(":", 1)[1]
             custom = next((options for label, options in self._custom_templates if label == name), None)
@@ -462,9 +475,66 @@ class PostCaptureEditor(QWidget):
             return
         self._custom_templates = [(label, data) for label, data in self._custom_templates if label.casefold() != name.casefold()]
         self._custom_templates.append((name, self.options.as_dict()))
-        self.settings.setValue("post_capture_templates", json.dumps([{"name": label, "options": data} for label, data in self._custom_templates]))
-        self.template_combo.addItem(f"{name} · Custom", f"custom:{name}")
-        self.template_combo.setCurrentIndex(self.template_combo.count() - 1)
+        self._persist_custom_templates(select_name=name)
+
+    def _edit_template(self) -> None:
+        """Update the selected custom template with current controls, optionally renaming it."""
+        template_id = str(self.template_combo.currentData() or "")
+        if not template_id.startswith("custom:"):
+            return
+        old_name = template_id.split(":", 1)[1]
+        name, accepted = QInputDialog.getText(
+            self, "Edit overlay template", "Template name", text=old_name
+        )
+        name = name.strip()
+        if not accepted or not name:
+            return
+        if any(label.casefold() == name.casefold() and label.casefold() != old_name.casefold()
+               for label, _data in self._custom_templates):
+            QMessageBox.warning(self, "Template name in use", "Choose a different name for this template.")
+            return
+        self._custom_templates = [
+            (name if label.casefold() == old_name.casefold() else label,
+             self.options.as_dict() if label.casefold() == old_name.casefold() else data)
+            for label, data in self._custom_templates
+        ]
+        self._persist_custom_templates(select_name=name)
+
+    def _delete_template(self) -> None:
+        """Delete the selected user template after explicit confirmation."""
+        template_id = str(self.template_combo.currentData() or "")
+        if not template_id.startswith("custom:"):
+            return
+        name = template_id.split(":", 1)[1]
+        answer = QMessageBox.question(
+            self,
+            "Delete overlay template",
+            f"Delete the custom template ‘{name}’? This cannot be undone.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Cancel,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        self._custom_templates = [
+            (label, data) for label, data in self._custom_templates
+            if label.casefold() != name.casefold()
+        ]
+        self._persist_custom_templates()
+
+    def _persist_custom_templates(self, *, select_name: str | None = None) -> None:
+        self.settings.setValue(
+            "post_capture_templates",
+            json.dumps([{"name": label, "options": data} for label, data in self._custom_templates]),
+        )
+        with QSignalBlocker(self.template_combo):
+            self.template_combo.clear()
+            for template_id, title in BUILTIN_TEMPLATES:
+                self.template_combo.addItem(title, template_id)
+            for label, _data in self._custom_templates:
+                self.template_combo.addItem(f"{label} · Custom", f"custom:{label}")
+            index = self.template_combo.findData(f"custom:{select_name}") if select_name else -1
+            self.template_combo.setCurrentIndex(index if index >= 0 else 0)
+        self._apply_selected_template()
 
     def _sync_controls_from_options(self) -> None:
         for key, checkbox in self._content_checks.items():

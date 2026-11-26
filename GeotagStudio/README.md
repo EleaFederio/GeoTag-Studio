@@ -107,7 +107,9 @@ supports editable date/time display, timezone text, coordinates, GPS details,
 camera/exposure details, addresses, project text, and custom lines. Eight
 built-in layouts and saved custom templates control font, color, translucent
 background, position, map dimensions, borders, shadows, and optional PNG
-watermarks. Drag the text card or map on the live preview to reposition it.
+watermarks. Save, edit or rename, and delete custom templates from the template
+controls; deletion requires confirmation. Drag the text card or map on the live
+preview to reposition it.
 The renderer automatically moves or reduces the mini map when it would overlap
 the photo details card.
 The map is a static, attributed image composed from the configured OSM or
